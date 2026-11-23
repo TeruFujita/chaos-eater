@@ -76,6 +76,13 @@ class ChaosEaterJobRequest(BaseModel):
     execution_mode: Literal["full-auto", "interactive"] = Field(default="full-auto", description="Execution mode")
     approval_agents: List[str] = Field(default_factory=list, description="Agent patterns requiring approval")
 
+    # Research ablation slots (optional). verify/inject/repair ∈ {llm, code}.
+    # verify=code skips SteadyState* LLM agents and loads fixture scripts.
+    slots: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Ablation backends, e.g. {\"verify\":\"code\",\"verify_fixtures\":[\"pipeline_v0/fixtures/nginx/verify/pod_running.py\"]}",
+    )
+
     @model_validator(mode="after")
     def _require_exactly_one(self):
         if bool(self.project_path) == bool(self.input_data):
@@ -1026,6 +1033,8 @@ async def run_chaos_eater_cycle(
             resume_from_agent=resume_from_agent,
             checkpoint=checkpoint,
             initial_retry_context=initial_retry_context,
+            slots=request.slots,
+            project_path=request.project_path,
         )
         result: ChaosEaterOutput = await runner_loop.run_in_executor(None, run_fn)
 

@@ -344,16 +344,34 @@ class Experimenter:
         #--------------------------
         # wait for workflow to end
         #--------------------------
-        workflow_running = True
-        while(workflow_running):
-            # is_running = self.ce_tool.status_check() # TODO
-            # https://chaos-mesh.org/docs/check-workflow-status/
-            entry_node_name = type_cmd(f'kubectl get workflownode --context {kube_context} -n {namespace} --selector="chaos-mesh.org/workflow={experiment.workflow_name}" -o custom-columns=:metadata.name | grep "^the-entry"', widget=False)
-            entry_node_name = entry_node_name.strip()
-            json_res = json.loads(type_cmd(f"kubectl get workflownode {entry_node_name} --context {kube_context} -n {namespace} -o json", widget=False))
-            conditions = json_res["status"]["conditions"]
-            status_accomplished = next((c["status"] for c in conditions if c["type"] == "Accomplished"), None)
-            workflow_running = (status_accomplished == "False")
+        # Chaos Mesh WorkflowNode conditions are three-valued for Accomplished:
+        #   missing -> still starting; "False" -> running; "True" -> finished.
+        # Waiting only while status == "False" treats "missing" as finished and
+        # races right after apply (see README research-fork note, 2026-10-23).
+        # https://chaos-mesh.org/docs/check-workflow-status/
+        entry_conditions = []
+        while True:
+            entry_node_name = type_cmd(
+                f'kubectl get workflownode --context {kube_context} -n {namespace} '
+                f'--selector="chaos-mesh.org/workflow={experiment.workflow_name}" '
+                f'-o custom-columns=:metadata.name | grep "^the-entry"',
+                widget=False,
+            ).strip()
+            if not entry_node_name:
+                time.sleep(check_interval)
+                continue
+            json_res = json.loads(type_cmd(
+                f"kubectl get workflownode {entry_node_name} --context {kube_context} "
+                f"-n {namespace} -o json",
+                widget=False,
+            ))
+            entry_conditions = json_res.get("status", {}).get("conditions") or []
+            status_accomplished = next(
+                (c["status"] for c in entry_conditions if c["type"] == "Accomplished"),
+                None,
+            )
+            if status_accomplished == "True":
+                break
             time.sleep(check_interval)
         self.message_logger.stream("#### Completed the chaos experiment!", final=True)
 
@@ -372,12 +390,32 @@ class Experimenter:
                 pod_prefixes.append(elm["name"])
         # get pod names
         pod_names = [
-            type_cmd(f'kubectl get pod -o custom-columns=:metadata.name --context {kube_context} -n {namespace} --selector="chaos-mesh.org/workflow={experiment.workflow_name}" | grep "{pod_prefix + "-"}"').strip()
+            type_cmd(
+                f'kubectl get pod -o custom-columns=:metadata.name --context {kube_context} '
+                f'-n {namespace} --selector="chaos-mesh.org/workflow={experiment.workflow_name}" '
+                f'| grep "{pod_prefix + "-"}"',
+                widget=False,
+            ).strip()
             for pod_prefix in pod_prefixes
         ]
         missed_idx =  [i for i, x in enumerate(pod_names) if x == ""]
-        pod_names = list(filter(None, pod_names)) # If experiment exceeds deadline, we cannot find the pod
-        assert len(pod_prefixes) == len(pod_names), f"WORKFLOW_DEADLINE_EXCEEDED: {len(pod_prefixes) - len(pod_names)} task(s) missed due to deadline exceeding.\nMissed task(s): {[pod_prefixes[idx] for idx in missed_idx]}"
+        pod_names = list(filter(None, pod_names))
+        if len(pod_prefixes) != len(pod_names):
+            deadline_exceeded = next(
+                (c["status"] for c in entry_conditions if c["type"] == "DeadlineExceed"),
+                None,
+            ) == "True"
+            missed = [pod_prefixes[idx] for idx in missed_idx]
+            if deadline_exceeded:
+                raise AssertionError(
+                    f"WORKFLOW_DEADLINE_EXCEEDED: {len(missed)} task(s) missed due to deadline exceeding.\n"
+                    f"Missed task(s): {missed}"
+                )
+            raise AssertionError(
+                f"UNITTEST_PODS_NOT_FOUND: {len(missed)} unittest task pod(s) were not found after "
+                f"workflow Accomplished=True (not necessarily a Chaos Mesh deadline).\n"
+                f"Missed task(s): {missed}"
+            )
         # get status
         pod_statuses = {}
         for pod_prefix, pod_name in zip(pod_prefixes, pod_names):

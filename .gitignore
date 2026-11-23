@@ -1,5 +1,6 @@
 __pycache__/
 sandbox/
+sandbox.bak_*/
 old/
 .ipynb_checkpoints
 .env
@@ -7,10 +8,19 @@ old/
 .python-version
 nohup.out
 .coverage
+.vscode/
+
+# pipeline_v0 local run artifacts (keep results/.gitignore + .gitkeep only)
+pipeline_v0/results.bak_*/
+pipeline_v0/results/**
+!pipeline_v0/results/.gitignore
+!pipeline_v0/results/.gitkeep
 
 # Evaluation results (generated, not tracked)
 evaluation/ase2025/results/*/checkpoints/
 evaluation/ase2025/results/*/logs/
+evaluation/ase2025/logs/
+evaluation/ase2025/results_minimal_*/
 evaluation/synthetic/data/
 evaluation/synthetic/data_weak/
 evaluation/synthetic/results/

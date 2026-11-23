@@ -1,11 +1,16 @@
 import os
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, List
 
 from .steady_states.steady_state_definer import SteadyStateDefiner, SteadyStates
+from .steady_states.code_steady_states import (
+    REPLACED_OFFICIAL_AGENTS,
+    build_steady_states_from_fixtures,
+    resolve_verify_fixtures,
+)
 from .faults.fault_definer import FaultDefiner, FaultScenario
 from ..utils.wrappers import LLM, BaseModel
 from ..utils.functions import save_json, MessageLogger
-from ..utils.llms import AgentLogger
+from ..utils.llms import AgentLogger, LLMLog, TokenUsage
 from ..utils.agent_runner import AgentRunner, AgentStep
 from ..ce_tools.ce_tool_base import CEToolBase
 from ..preprocessing.preprocessor import ProcessedData
@@ -76,6 +81,9 @@ class Hypothesizer:
         on_agent_start: Optional[Callable[[str], None]] = None,
         on_agent_end: Optional[Callable[[str, Any], None]] = None,
         initial_retry_context: Optional[dict] = None,
+        verify_backend: str = "llm",
+        verify_fixtures: Optional[List[str]] = None,
+        project_path: Optional[str] = None,
     ) -> Hypothesis:
         #----------------
         # initialization
@@ -83,6 +91,7 @@ class Hypothesizer:
         hypothesis_dir = f"{work_dir}/hypothesis"
         checkpoint_dir = f"{work_dir}/checkpoints"
         os.makedirs(hypothesis_dir, exist_ok=True)
+        verify_backend = (verify_backend or "llm").lower()
 
         # Parse resume_from_agent to determine which sub-agent to resume from
         runner_resume_agent = None
@@ -94,7 +103,13 @@ class Hypothesizer:
             ss_agents = ["draft_agent", "inspection_agent", "threshold_agent", "unittest_agent", "completion_check_agent"]
             fault_agents = ["fault_scenario_agent", "fault_refiner"]
 
-            if any(resume_from_agent.startswith(prefix) for prefix in ss_agents):
+            if verify_backend == "code" and (
+                any(resume_from_agent.startswith(prefix) for prefix in ss_agents)
+                or resume_from_agent in ("steady_state_definer", "code_verify")
+            ):
+                # code path has no LLM sub-agents; resume at code_verify step
+                runner_resume_agent = "code_verify"
+            elif any(resume_from_agent.startswith(prefix) for prefix in ss_agents):
                 runner_resume_agent = "steady_state_definer"
                 ss_resume_agent = resume_from_agent
             elif any(resume_from_agent.startswith(prefix) for prefix in fault_agents):
@@ -114,18 +129,30 @@ class Hypothesizer:
             on_agent_end=on_agent_end,
         )
 
-        # Step 1: Define steady states
-        runner.add_step(AgentStep(
-            name="steady_state_definer",
-            run_fn=lambda: self._run_steady_state_definer(
-                data, kube_context, hypothesis_dir, checkpoint_dir,
-                max_num_steady_states, max_retries, agent_logger,
-                ss_resume_agent, on_agent_start, on_agent_end
-            ),
-            output_key="steady_states",
-        ))
+        # Step 1: Define steady states (LLM or code slot)
+        if verify_backend == "code":
+            runner.add_step(AgentStep(
+                name="code_verify",
+                run_fn=lambda: self._run_code_verify(
+                    hypothesis_dir=hypothesis_dir,
+                    project_path=project_path,
+                    verify_fixtures=verify_fixtures,
+                    agent_logger=agent_logger,
+                ),
+                output_key="steady_states",
+            ))
+        else:
+            runner.add_step(AgentStep(
+                name="steady_state_definer",
+                run_fn=lambda: self._run_steady_state_definer(
+                    data, kube_context, hypothesis_dir, checkpoint_dir,
+                    max_num_steady_states, max_retries, agent_logger,
+                    ss_resume_agent, on_agent_start, on_agent_end
+                ),
+                output_key="steady_states",
+            ))
 
-        # Step 2: Define faults
+        # Step 2: Define faults (always LLM for now; inject slot later)
         runner.add_step(AgentStep(
             name="fault_definer",
             run_fn=lambda steady_states: self._run_fault_definer(
@@ -151,6 +178,38 @@ class Hypothesizer:
         )
         save_json(f"{hypothesis_dir}/hypothesis.json", hypothesis.dict())
         return hypothesis
+
+    def _run_code_verify(
+        self,
+        hypothesis_dir: str,
+        project_path: Optional[str],
+        verify_fixtures: Optional[List[str]],
+        agent_logger: Optional[AgentLogger],
+    ) -> SteadyStates:
+        """Research slot verify=code: build SteadyStates from fixtures (0 LLM tokens)."""
+        fixture_rels = resolve_verify_fixtures(project_path, verify_fixtures)
+        steady_states = build_steady_states_from_fixtures(
+            work_dir=hypothesis_dir,
+            fixture_rels=fixture_rels,
+        )
+        save_json(f"{hypothesis_dir}/steady_states.json", steady_states.dict())
+        if agent_logger is not None:
+            agent_logger.add_log(
+                "hypothesis",
+                LLMLog(
+                    agent_name="code_verify",
+                    token_usage=TokenUsage(
+                        input_tokens=0, output_tokens=0, total_tokens=0
+                    ),
+                    message_history=[
+                        (
+                            f"slots.verify=code fixtures={fixture_rels}; "
+                            f"replaces={REPLACED_OFFICIAL_AGENTS}"
+                        )
+                    ],
+                ),
+            )
+        return steady_states
 
     def _run_steady_state_definer(
         self,

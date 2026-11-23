@@ -26,6 +26,18 @@ python -m pipeline_v0 --config pipeline_v0/configs/nginx.yaml --mode C3 --execut
 # 期待: pre_verify=pass, pod-kill 後 post_verify=fail（restartPolicy: Never）
 ```
 
+### 小さなテストケース + Docker 監視（研究室サーバ向け）
+
+GUI は使わない。ケース定義は `pipeline_v0/cases/nginx-weak-podkill.md`。
+
+```bash
+# 監視しながら C3 を実行（成果物: pipeline_v0/results/mini_case_*）
+sg docker -c 'bash pipeline_v0/scripts/run_mini_case_with_monitor.sh'
+
+# 監視のみ（別ターミナルで C0 GUI を回すとき）
+sg docker -c 'bash pipeline_v0/scripts/monitor_docker.sh pipeline_v0/results/monitor_manual 5'
+```
+
 Windows: `pipeline_v0/scripts/run_critical.ps1`
 
 ## カンニング回避ルール（重要）

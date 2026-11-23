@@ -82,6 +82,8 @@ class ChaosEater:
         resume_from_agent: str = None,  # Agent-level resume
         checkpoint: 'ChaosEaterOutput' = None,
         initial_retry_context: Optional[dict] = None,  # For resume with feedback
+        slots: Optional[dict] = None,  # research ablation: {verify,inject,repair: code|llm}
+        project_path: Optional[str] = None,
     ) -> ChaosEaterOutput:
         # Define phase order for resume logic
         PHASE_ORDER = ["preprocess", "hypothesis", "experiment_plan", "experiment", "analysis", "improvement", "postprocess"]
@@ -228,6 +230,9 @@ class ChaosEater:
 
             start_time = time.time()
             phase_retry_context = initial_retry_context if resume_from == "hypothesis" else None
+            slots = slots or {}
+            verify_backend = str(slots.get("verify", "llm")).lower()
+            verify_fixtures = slots.get("verify_fixtures")
             hypothesis = self.hypothesizer.hypothesize(
                 data=data,
                 kube_context=kube_context,
@@ -239,6 +244,9 @@ class ChaosEater:
                 on_agent_start=on_agent_start,
                 on_agent_end=on_agent_end,
                 initial_retry_context=phase_retry_context,
+                verify_backend=verify_backend,
+                verify_fixtures=verify_fixtures,
+                project_path=project_path,
             )
             ce_output.run_time["hypothesis"] = time.time() - start_time
             ce_output.ce_cycle.hypothesis = hypothesis
