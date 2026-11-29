@@ -85,6 +85,10 @@ class ChaosEater:
         slots: Optional[dict] = None,  # research ablation: {verify,inject,repair: code|llm}
         project_path: Optional[str] = None,
     ) -> ChaosEaterOutput:
+        slots = slots or {}
+        repair_backend = str(slots.get("repair", "llm")).lower()
+        repair_fixtures = slots.get("repair_fixtures")
+
         # Define phase order for resume logic
         PHASE_ORDER = ["preprocess", "hypothesis", "experiment_plan", "experiment", "analysis", "improvement", "postprocess"]
 
@@ -233,6 +237,8 @@ class ChaosEater:
             slots = slots or {}
             verify_backend = str(slots.get("verify", "llm")).lower()
             verify_fixtures = slots.get("verify_fixtures")
+            inject_backend = str(slots.get("inject", "llm")).lower()
+            inject_fixtures = slots.get("inject_fixtures")
             hypothesis = self.hypothesizer.hypothesize(
                 data=data,
                 kube_context=kube_context,
@@ -246,6 +252,8 @@ class ChaosEater:
                 initial_retry_context=phase_retry_context,
                 verify_backend=verify_backend,
                 verify_fixtures=verify_fixtures,
+                inject_backend=inject_backend,
+                inject_fixtures=inject_fixtures,
                 project_path=project_path,
             )
             ce_output.run_time["hypothesis"] = time.time() - start_time
@@ -408,6 +416,9 @@ class ChaosEater:
                 agent_logger=agent_logger,
                 on_agent_start=on_agent_start,
                 on_agent_end=on_agent_end,
+                repair_backend=repair_backend,
+                repair_fixtures=repair_fixtures,
+                project_path=project_path,
             )
             ce_output.run_time["improvement"].append(time.time() - start_time)
             ce_output.ce_cycle.reconfig_history.append(reconfig)

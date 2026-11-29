@@ -3,11 +3,16 @@ from typing import Optional, Callable, Any, List
 
 from .steady_states.steady_state_definer import SteadyStateDefiner, SteadyStates
 from .steady_states.code_steady_states import (
-    REPLACED_OFFICIAL_AGENTS,
+    REPLACED_OFFICIAL_AGENTS as VERIFY_REPLACED_AGENTS,
     build_steady_states_from_fixtures,
     resolve_verify_fixtures,
 )
 from .faults.fault_definer import FaultDefiner, FaultScenario
+from .faults.code_faults import (
+    REPLACED_OFFICIAL_AGENTS as INJECT_REPLACED_AGENTS,
+    build_fault_scenario_from_fixtures,
+    resolve_inject_fixtures,
+)
 from ..utils.wrappers import LLM, BaseModel
 from ..utils.functions import save_json, MessageLogger
 from ..utils.llms import AgentLogger, LLMLog, TokenUsage
@@ -83,6 +88,8 @@ class Hypothesizer:
         initial_retry_context: Optional[dict] = None,
         verify_backend: str = "llm",
         verify_fixtures: Optional[List[str]] = None,
+        inject_backend: str = "llm",
+        inject_fixtures: Optional[List[str]] = None,
         project_path: Optional[str] = None,
     ) -> Hypothesis:
         #----------------
@@ -92,6 +99,7 @@ class Hypothesizer:
         checkpoint_dir = f"{work_dir}/checkpoints"
         os.makedirs(hypothesis_dir, exist_ok=True)
         verify_backend = (verify_backend or "llm").lower()
+        inject_backend = (inject_backend or "llm").lower()
 
         # Parse resume_from_agent to determine which sub-agent to resume from
         runner_resume_agent = None
@@ -109,6 +117,11 @@ class Hypothesizer:
             ):
                 # code path has no LLM sub-agents; resume at code_verify step
                 runner_resume_agent = "code_verify"
+            elif inject_backend == "code" and (
+                any(resume_from_agent.startswith(prefix) for prefix in fault_agents)
+                or resume_from_agent in ("fault_definer", "code_inject")
+            ):
+                runner_resume_agent = "code_inject"
             elif any(resume_from_agent.startswith(prefix) for prefix in ss_agents):
                 runner_resume_agent = "steady_state_definer"
                 ss_resume_agent = resume_from_agent
@@ -152,16 +165,29 @@ class Hypothesizer:
                 output_key="steady_states",
             ))
 
-        # Step 2: Define faults (always LLM for now; inject slot later)
-        runner.add_step(AgentStep(
-            name="fault_definer",
-            run_fn=lambda steady_states: self._run_fault_definer(
-                data, steady_states, hypothesis_dir, checkpoint_dir, max_retries, agent_logger,
-                fault_resume_agent, on_agent_start, on_agent_end
-            ),
-            output_key="fault",
-            depends_on=["steady_states"],
-        ))
+        # Step 2: Define faults (LLM or code slot)
+        if inject_backend == "code":
+            runner.add_step(AgentStep(
+                name="code_inject",
+                run_fn=lambda steady_states: self._run_code_inject(
+                    hypothesis_dir=hypothesis_dir,
+                    project_path=project_path,
+                    inject_fixtures=inject_fixtures,
+                    agent_logger=agent_logger,
+                ),
+                output_key="fault",
+                depends_on=["steady_states"],
+            ))
+        else:
+            runner.add_step(AgentStep(
+                name="fault_definer",
+                run_fn=lambda steady_states: self._run_fault_definer(
+                    data, steady_states, hypothesis_dir, checkpoint_dir, max_retries, agent_logger,
+                    fault_resume_agent, on_agent_start, on_agent_end
+                ),
+                output_key="fault",
+                depends_on=["steady_states"],
+            ))
 
         # Run all agents (with resume support)
         results = runner.run(
@@ -204,12 +230,45 @@ class Hypothesizer:
                     message_history=[
                         (
                             f"slots.verify=code fixtures={fixture_rels}; "
-                            f"replaces={REPLACED_OFFICIAL_AGENTS}"
+                            f"replaces={VERIFY_REPLACED_AGENTS}"
                         )
                     ],
                 ),
             )
         return steady_states
+
+    def _run_code_inject(
+        self,
+        hypothesis_dir: str,
+        project_path: Optional[str],
+        inject_fixtures: Optional[List[str]],
+        agent_logger: Optional[AgentLogger],
+    ) -> FaultScenario:
+        """Research slot inject=code: build FaultScenario from fixtures (0 LLM tokens)."""
+        fixture_rels = resolve_inject_fixtures(project_path, inject_fixtures)
+        fault_dir = f"{hypothesis_dir}/faults"
+        fault = build_fault_scenario_from_fixtures(
+            work_dir=fault_dir,
+            fixture_rels=fixture_rels,
+        )
+        save_json(f"{hypothesis_dir}/faults.json", fault.dict())
+        if agent_logger is not None:
+            agent_logger.add_log(
+                "hypothesis",
+                LLMLog(
+                    agent_name="code_inject",
+                    token_usage=TokenUsage(
+                        input_tokens=0, output_tokens=0, total_tokens=0
+                    ),
+                    message_history=[
+                        (
+                            f"slots.inject=code fixtures={fixture_rels}; "
+                            f"replaces={INJECT_REPLACED_AGENTS}"
+                        )
+                    ],
+                ),
+            )
+        return fault
 
     def _run_steady_state_definer(
         self,

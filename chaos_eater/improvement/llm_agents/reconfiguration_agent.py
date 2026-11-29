@@ -230,7 +230,18 @@ class ReconfigurationAgent:
                 mod_type = mod_k8s_yaml["mod_type"]
                 fpath = f"{mod_dir}/{mod_k8s_yaml['fname']}"
                 if mod_type in ["create", "replace"]:
-                    write_file(fpath, mod_k8s_yaml['code'])
+                    # LLM sometimes emits replace/create with explanation only and no
+                    # "code" (e.g. "service unchanged"). copy_dir already placed the
+                    # previous file, so missing code on replace is a no-op; create
+                    # without code is invalid.
+                    code = mod_k8s_yaml.get("code")
+                    if code is None or code == "":
+                        if mod_type == "replace":
+                            continue
+                        raise KeyError(
+                            f"reconfigure create missing 'code' for {mod_k8s_yaml.get('fname')}"
+                        )
+                    write_file(fpath, code)
                 elif mod_type == "delete":
                     delete_file(fpath)
                 else:
@@ -244,12 +255,22 @@ class ReconfigurationAgent:
                     if reconfig_yaml["fname"] == k8s_yaml.fname:
                         mod_type = reconfig_yaml["mod_type"]
                         if mod_type == "replace":
-                            k8s_yamls.append(File(
-                                path=f"{mod_dir}/{reconfig_yaml['fname']}",
-                                content=reconfig_yaml["code"],
-                                work_dir=mod_dir,
-                                fname=k8s_yaml.fname
-                            ))
+                            code = reconfig_yaml.get("code")
+                            if code is None or code == "":
+                                # unchanged replace: keep previous content
+                                k8s_yamls.append(File(
+                                    path=f"{mod_dir}/{k8s_yaml.fname}",
+                                    content=k8s_yaml.content,
+                                    work_dir=mod_dir,
+                                    fname=k8s_yaml.fname
+                                ))
+                            else:
+                                k8s_yamls.append(File(
+                                    path=f"{mod_dir}/{reconfig_yaml['fname']}",
+                                    content=code,
+                                    work_dir=mod_dir,
+                                    fname=k8s_yaml.fname
+                                ))
                             is_found = True
                             break
                         elif mod_type == "delete":
@@ -267,9 +288,14 @@ class ReconfigurationAgent:
             for reconfig_yaml in reconfig_yamls:
                 print(reconfig_yaml)
                 if reconfig_yaml["mod_type"] == "create":
+                    code = reconfig_yaml.get("code")
+                    if code is None or code == "":
+                        raise KeyError(
+                            f"reconfigure create missing 'code' for {reconfig_yaml.get('fname')}"
+                        )
                     k8s_yamls.append(File(
                         path=f"{mod_dir}/{reconfig_yaml['fname']}",
-                        content=reconfig_yaml["code"],
+                        content=code,
                         work_dir=mod_dir,
                         fname=reconfig_yaml["fname"]
                     ))

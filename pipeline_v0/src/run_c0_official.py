@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import time
 import uuid
@@ -15,21 +16,30 @@ from typing import Any
 
 import requests
 
+from pipeline_v0.src.env_heal import heal_environment
+
 ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_API = "http://127.0.0.1:8000"
 DEFAULT_MODEL = "openai/gpt-4o-2024-08-06"
 DEFAULT_CTX = "kind-chaos-eater-cluster"
 DEFAULT_INSTRUCT = "The Chaos-Engineering experiment must be completed within 1 minute."
+DEFAULT_SMOKE_ATTEMPTS = 3
 
 
-def run_shared_smoke(out_dir: Path) -> tuple[bool, str]:
+def run_shared_smoke(out_dir: Path, *, attempt: int = 1) -> tuple[bool, str]:
     """Run the shared foundation smoke (includes the API memory check E1).
 
     The smoke writes into <out_dir>/smoke/ so the verdict always belongs to this run.
     Returns (passed, reason). A crash without verdict.json counts as FAIL.
     """
     smoke_dir = out_dir / "smoke"
+    if smoke_dir.exists():
+        # Keep prior failed attempts for env-vs-method labeling.
+        n = 1
+        while (out_dir / f"smoke_attempt_{n}").exists():
+            n += 1
+        smoke_dir.rename(out_dir / f"smoke_attempt_{n}")
     smoke_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         ["python3", "-m", "pipeline_v0.src.foundation_smoke", "--out-dir", str(smoke_dir)],
@@ -45,6 +55,59 @@ def run_shared_smoke(out_dir: Path) -> tuple[bool, str]:
     if proc.returncode != 0 or verdict != "PASS":
         return False, f"smoke verdict={verdict} exit={proc.returncode} (see smoke/summary.md)"
     return True, "smoke PASS"
+
+
+def run_shared_smoke_with_heal(
+    out_dir: Path,
+    *,
+    kube_context: str = DEFAULT_CTX,
+    smoke_attempts: int = DEFAULT_SMOKE_ATTEMPTS,
+    smoke_heal: bool = True,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Smoke gate with optional env heal + retry on failure.
+
+    Returns (passed, reason, attempt_log).
+    """
+    attempts = max(1, int(smoke_attempts))
+    log: list[dict[str, Any]] = []
+    last_reason = "smoke not run"
+    for i in range(1, attempts + 1):
+        ok, reason = run_shared_smoke(out_dir, attempt=i)
+        entry: dict[str, Any] = {
+            "attempt": i,
+            "ok": ok,
+            "reason": reason,
+            "ts": time.time(),
+        }
+        print(json.dumps({"smoke": entry}, ensure_ascii=False), flush=True)
+        if ok:
+            log.append(entry)
+            (out_dir / "smoke_attempts.json").write_text(
+                json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            return True, reason, log
+        last_reason = reason
+        if (not smoke_heal) or i >= attempts:
+            log.append(entry)
+            break
+        heal = heal_environment(
+            root=ROOT,
+            ctx=kube_context,
+            log_path=out_dir / "smoke_heal.jsonl",
+        )
+        entry["heal"] = {"ok": heal.get("ok"), "steps": [s.get("name") for s in heal.get("steps", [])]}
+        log.append(entry)
+        print(
+            json.dumps(
+                {"smoke_heal": {"after_attempt": i, "ok": heal.get("ok")}},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    (out_dir / "smoke_attempts.json").write_text(
+        json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return False, last_reason, log
 
 
 def claim_cluster(api: str, session_id: str, preferred: str) -> dict[str, Any]:
@@ -124,16 +187,30 @@ def run_c0(
     session_id: str | None = None,
     slot_verify: str = "llm",
     verify_fixtures: list[str] | None = None,
+    slot_inject: str = "llm",
+    inject_fixtures: list[str] | None = None,
+    slot_repair: str = "llm",
+    repair_fixtures: list[str] | None = None,
     skip_smoke: bool = False,
+    smoke_attempts: int = DEFAULT_SMOKE_ATTEMPTS,
+    smoke_heal: bool = True,
 ) -> dict[str, Any]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     session_id = session_id or f"pipeline_v0_c0_{uuid.uuid4().hex[:8]}"
     slot_verify = (slot_verify or "llm").lower()
+    slot_inject = (slot_inject or "llm").lower()
+    slot_repair = (slot_repair or "llm").lower()
 
     # Gate: the shared smoke (incl. API memory check) must PASS before any job is created.
+    # On failure, optionally heal kind/API and retry the same run (env recovery, not method).
     if not skip_smoke:
-        smoke_ok, smoke_reason = run_shared_smoke(out_dir)
+        smoke_ok, smoke_reason, smoke_log = run_shared_smoke_with_heal(
+            out_dir,
+            kube_context=kube_context,
+            smoke_attempts=smoke_attempts,
+            smoke_heal=smoke_heal,
+        )
         if not smoke_ok:
             summary = {
                 "side": "C0",
@@ -142,6 +219,8 @@ def run_c0(
                 "error": smoke_reason,
                 "session_id": session_id,
                 "job_id": None,
+                "smoke_attempts": smoke_log,
+                "class": "ENV/SMOKE",
             }
             (out_dir / "summary.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -171,10 +250,20 @@ def run_c0(
         "execution_mode": "full-auto",
         "approval_agents": [],
     }
+    slots: dict[str, Any] = {}
     if slot_verify != "llm" or verify_fixtures:
-        slots: dict[str, Any] = {"verify": slot_verify}
+        slots["verify"] = slot_verify
         if verify_fixtures:
             slots["verify_fixtures"] = verify_fixtures
+    if slot_inject != "llm" or inject_fixtures:
+        slots["inject"] = slot_inject
+        if inject_fixtures:
+            slots["inject_fixtures"] = inject_fixtures
+    if slot_repair != "llm" or repair_fixtures:
+        slots["repair"] = slot_repair
+        if repair_fixtures:
+            slots["repair_fixtures"] = repair_fixtures
+    if slots:
         body["slots"] = slots
     (out_dir / "c0_request.json").write_text(
         json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -229,7 +318,42 @@ def main() -> None:
         default=None,
         help="Fixture path relative to repo root (repeatable). Default for nginx when --slot-verify=code.",
     )
+    parser.add_argument(
+        "--slot-inject",
+        choices=["llm", "code"],
+        default="llm",
+        help="Research slot inject backend (code skips FaultScenario/FaultRefiner LLM agents)",
+    )
+    parser.add_argument(
+        "--inject-fixture",
+        action="append",
+        default=None,
+        help="Chaos Mesh YAML relative to repo root (repeatable). Default for nginx when --slot-inject=code.",
+    )
+    parser.add_argument(
+        "--slot-repair",
+        choices=["llm", "code"],
+        default="llm",
+        help="Research slot repair backend (code skips ReconfigurationAgent LLM)",
+    )
+    parser.add_argument(
+        "--repair-fixture",
+        action="append",
+        default=None,
+        help="K8s YAML relative to repo root (repeatable). Default for nginx when --slot-repair=code.",
+    )
     parser.add_argument("--skip-smoke", action="store_true", help="Skip shared smoke gate (debug only)")
+    parser.add_argument(
+        "--smoke-attempts",
+        type=int,
+        default=DEFAULT_SMOKE_ATTEMPTS,
+        help="Max smoke tries including the first (default 3). On fail, heal env then retry.",
+    )
+    parser.add_argument(
+        "--no-smoke-heal",
+        action="store_true",
+        help="Disable kind/API heal between smoke failures",
+    )
     args = parser.parse_args()
     summary = run_c0(
         api=args.api,
@@ -241,7 +365,13 @@ def main() -> None:
         poll_s=args.poll_s,
         slot_verify=args.slot_verify,
         verify_fixtures=args.verify_fixture,
+        slot_inject=args.slot_inject,
+        inject_fixtures=args.inject_fixture,
+        slot_repair=args.slot_repair,
+        repair_fixtures=args.repair_fixture,
         skip_smoke=args.skip_smoke,
+        smoke_attempts=args.smoke_attempts,
+        smoke_heal=not args.no_smoke_heal,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     raise SystemExit(0 if summary.get("status") == "completed" else 1)

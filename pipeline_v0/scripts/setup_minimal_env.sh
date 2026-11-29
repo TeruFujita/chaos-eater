@@ -11,6 +11,8 @@ cd "$ROOT"
 export PATH="${HOME}/.local/bin:${PATH}"
 export MOUNTED_HOST_PATH="$ROOT"
 CLUSTER_NAME="${CLUSTER_NAME:-chaos-eater-cluster}"
+# etcd on SSD (/home → NVMe); Docker root stays on HDD.
+export ETCD_HOST_PATH="${ETCD_HOST_PATH:-${HOME}/kind-etcd/${CLUSTER_NAME}}"
 COMPOSE=(docker compose -f docker/docker-compose.minimal-standalone.yaml --env-file docker/.env)
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 (install to ~/.local/bin)"; exit 1; }; }
@@ -28,6 +30,11 @@ mkdir -p "${HOME}/.kube"
 
 echo "== delete old kind cluster if any"
 kind delete cluster --name "$CLUSTER_NAME" 2>/dev/null || true
+
+echo "== etcd hostPath on SSD: $ETCD_HOST_PATH"
+mkdir -p "$ETCD_HOST_PATH"
+rm -rf "${ETCD_HOST_PATH:?}/"*
+mkdir -p "$ETCD_HOST_PATH"
 
 echo "== create kind cluster"
 envsubst < k8s/kind_config.yaml | kind create cluster --config=- --name "$CLUSTER_NAME"

@@ -68,12 +68,15 @@ PAPER_SLOT_MAP: dict[str, dict[str, Any]] = {
             "ReconfigurationAgent",
             "SummaryAgent",
         ],
-        "code_means": "fixture Chaos Mesh YAML + inject.py",
-        "llm_means": "公式どおり障害をLLMが計画（未配線なら error）",
+        "code_means": (
+            "fixture Chaos Mesh YAML → 大本 Hypothesizer(code_inject) が FaultScenario を組み立て"
+            "（FaultScenarioAgent / FaultRefiner スキップ、トークン0）"
+        ),
+        "llm_means": "公式どおり FaultScenarioAgent → FaultRefiner",
+        "official_wiring": "chaos_eater/hypothesis/faults/code_faults.py + slots.inject in API",
         "note": (
             "ExperimentPlanAgent は障害・時間割・事前事後確認の計画をまとめて持つ。"
-            "inject=code では障害YAML固定が中心。refine_fault_params はクラス名ではなく "
-            "FaultScenario / ExperimentPlan 系の呼び出し名。"
+            "inject=code では障害YAML固定が中心。計画エージェント自体は LLM のまま。"
         ),
     },
     "repair": {
@@ -99,8 +102,12 @@ PAPER_SLOT_MAP: dict[str, dict[str, Any]] = {
             "AnalysisAgent",
             "SummaryAgent",
         ],
-        "code_means": "静的／ルール直し（未実装なら skipped/error）",
-        "llm_means": "repair_llm.py → ReconfigurationAgent 相当（Large）",
+        "code_means": (
+            "fixture K8s YAML → 大本 Improver(code_repair) が modified_k8s_yamls を組み立て"
+            "（ReconfigurationAgent スキップ、トークン0）"
+        ),
+        "llm_means": "公式どおり ReconfigurationAgent",
+        "official_wiring": "chaos_eater/improvement/code_repairs.py + slots.repair in API",
     },
 }
 

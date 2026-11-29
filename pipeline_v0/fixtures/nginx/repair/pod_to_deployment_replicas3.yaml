@@ -1,0 +1,26 @@
+# Research repair=code fixture for examples/nginx.
+# Mirrors the common ASE nginx reconfiguration: replace the single Pod
+# (restartPolicy: Never) with a Deployment (replicas: 3, restartPolicy: Always).
+# Selector label app=example stays compatible with examples/nginx/service.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-deployment
+  labels:
+    app: example
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: example
+  template:
+    metadata:
+      labels:
+        app: example
+    spec:
+      restartPolicy: Always
+      containers:
+      - name: example-container
+        image: nginx:1.17.1
+        ports:
+        - containerPort: 80

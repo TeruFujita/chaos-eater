@@ -174,39 +174,47 @@ def check_nginx_podkill(ctx: str, root: Path) -> dict[str, Any]:
         timeout=30,
     )
     time.sleep(1)
-    apply = _run(["kubectl", "--context", ctx, "apply", "-f", str(pod_yaml)])
-    if apply.returncode != 0:
-        return _check("E4_nginx_podkill", False, f"apply pod failed: {apply.stderr[:200]}")
-    wait = _run(
-        [
-            "kubectl",
-            "--context",
-            ctx,
-            "wait",
-            "--for=condition=Ready",
-            "pod/example-pod",
-            "-n",
-            "default",
-            "--timeout=120s",
-        ]
-    )
-    if wait.returncode != 0:
-        return _check("E4_nginx_podkill", False, "pod not Ready before inject")
-    inj = _run(["kubectl", "--context", ctx, "apply", "-f", str(fault_yaml)])
-    if inj.returncode != 0:
-        return _check("E4_nginx_podkill", False, f"apply fault failed: {inj.stderr[:200]}")
-    gone = False
-    for _ in range(40):
-        g = _run(["kubectl", "--context", ctx, "get", "pod", "example-pod", "-n", "default"])
-        if g.returncode != 0:
-            gone = True
-            break
-        time.sleep(3)
-    return _check(
-        "E4_nginx_podkill",
-        gone,
-        "pod removed after PodChaos" if gone else "pod still present after PodChaos wait",
-    )
+    try:
+        apply = _run(["kubectl", "--context", ctx, "apply", "-f", str(pod_yaml)])
+        if apply.returncode != 0:
+            return _check("E4_nginx_podkill", False, f"apply pod failed: {apply.stderr[:200]}")
+        wait = _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "wait",
+                "--for=condition=Ready",
+                "pod/example-pod",
+                "-n",
+                "default",
+                "--timeout=120s",
+            ],
+            timeout=150,
+        )
+        if wait.returncode != 0:
+            return _check("E4_nginx_podkill", False, "pod not Ready before inject")
+        inj = _run(["kubectl", "--context", ctx, "apply", "-f", str(fault_yaml)])
+        if inj.returncode != 0:
+            return _check("E4_nginx_podkill", False, f"apply fault failed: {inj.stderr[:200]}")
+        gone = False
+        for _ in range(40):
+            g = _run(["kubectl", "--context", ctx, "get", "pod", "example-pod", "-n", "default"])
+            if g.returncode != 0:
+                gone = True
+                break
+            time.sleep(3)
+        return _check(
+            "E4_nginx_podkill",
+            gone,
+            "pod removed after PodChaos" if gone else "pod still present after PodChaos wait",
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _check(
+            "E4_nginx_podkill",
+            False,
+            f"TimeoutExpired while waiting for pod/fault path: {exc.cmd!r}",
+        )
 
 
 def run_smoke(*, root: Path, out_dir: Path, ctx: str = "kind-chaos-eater-cluster") -> dict[str, Any]:

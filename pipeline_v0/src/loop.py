@@ -255,12 +255,17 @@ def main() -> None:
         append_agent_log(out_dir, "improvement", agent_name="improvement_skipped")
     else:
         if slots["repair"] == "code":
+            # Standalone loop.py does not host Improver; use official C0
+            # (run_c0_official.py --slot-repair code) for repair=code ablation.
             summary["repair"] = {
                 "status": "error",
                 "slot": "repair",
                 "backend": "code",
                 "llm_calls": 0,
-                "error": "repair backend=code is not implemented yet. Use llm.",
+                "error": (
+                    "pipeline_v0 loop.py has no Improver; use "
+                    "run_c0_official.py --slot-repair code for official repair=code."
+                ),
                 "paper_map": PAPER_SLOT_MAP["repair"],
             }
             summary["status"] = "error"

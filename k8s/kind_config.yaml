@@ -1,4 +1,6 @@
 # https://stackoverflow.com/questions/62694361/how-to-reference-a-local-volume-in-kind-kubernetes-in-docker
+# etcd only on SSD (ETCD_HOST_PATH); Docker/images/workdir stay on HDD.
+# See research-project-handoff/experiments/2026-11-26-HDD成功率と大規模立ち上げ指摘.md
 apiVersion: kind.x-k8s.io/v1alpha4
 kind: Cluster
 nodes:
@@ -6,3 +8,5 @@ nodes:
   extraMounts:
     - hostPath: ${MOUNTED_HOST_PATH}
       containerPath: /chaos-eater
+    - hostPath: ${ETCD_HOST_PATH}
+      containerPath: /var/lib/etcd

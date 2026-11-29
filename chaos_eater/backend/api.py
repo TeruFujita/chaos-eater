@@ -77,10 +77,14 @@ class ChaosEaterJobRequest(BaseModel):
     approval_agents: List[str] = Field(default_factory=list, description="Agent patterns requiring approval")
 
     # Research ablation slots (optional). verify/inject/repair ∈ {llm, code}.
-    # verify=code skips SteadyState* LLM agents and loads fixture scripts.
+    # verify=code / inject=code / repair=code skip the corresponding LLM agents and load fixtures.
     slots: Optional[Dict[str, Any]] = Field(
         default=None,
-        description="Ablation backends, e.g. {\"verify\":\"code\",\"verify_fixtures\":[\"pipeline_v0/fixtures/nginx/verify/pod_running.py\"]}",
+        description=(
+            "Ablation backends, e.g. "
+            "{\"verify\":\"code\",\"inject\":\"code\",\"repair\":\"code\","
+            "\"repair_fixtures\":[\"pipeline_v0/fixtures/nginx/repair/pod_to_deployment_replicas3.yaml\"]}"
+        ),
     )
 
     @model_validator(mode="after")
