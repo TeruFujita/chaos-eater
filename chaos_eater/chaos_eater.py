@@ -13,7 +13,7 @@ from .postprocessing.postprocessor import PostProcessor, ChaosCycle
 from .ce_tools.ce_tool_base import CEToolBase
 from .utils.constants import SKAFFOLD_YAML_TEMPLATE_PATH
 from .utils.wrappers import BaseModel, LLM
-from .utils.llms import AgentLogger
+from .utils.llms import AgentLogger, llm_model_label
 from .backend.streaming import FrontEndDisplayHandler
 from .utils.k8s import remove_all_resources_by_labels, remove_all_resources_by_namespace
 from .utils.schemas import File
@@ -45,26 +45,56 @@ class ChaosEater:
         ce_tool: CEToolBase,
         message_logger: MessageLogger,
         work_dir: str = "sandbox",
-        namespace: str = "chaos-eater"
+        namespace: str = "chaos-eater",
+        llm_by_phase: Optional[Dict[str, LLM]] = None,
+        fault_refiner_cascade: Optional[Dict[str, LLM]] = None,
+        scope_adjustment_cascade: Optional[Dict[str, LLM]] = None,
+        threshold_cascade: Optional[Dict[str, LLM]] = None,
+        unittest_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         # working directories
         self.root_dir = work_dir
         os.makedirs(self.root_dir,  exist_ok=True)
         # working namespace
         self.namespace = namespace
-        # llm
+        # llm (default) + optional per-phase override (research)
         self.llm = llm
+        self.llm_by_phase = dict(llm_by_phase or {})
+        self.fault_refiner_cascade = dict(fault_refiner_cascade or {})
+        self.scope_adjustment_cascade = dict(scope_adjustment_cascade or {})
+        self.threshold_cascade = dict(threshold_cascade or {})
+        self.unittest_cascade = dict(unittest_cascade or {})
+
+        def _llm_for(*phases: str) -> LLM:
+            for phase in phases:
+                if phase in self.llm_by_phase:
+                    return self.llm_by_phase[phase]
+            return llm
+
         # message logger
         self.message_logger = message_logger
         # CE tool
         self.ce_tool = ce_tool
-        # agent managers
-        self.preprocessor  = PreProcessor(llm, self.message_logger)
-        self.hypothesizer  = Hypothesizer(llm, ce_tool, self.message_logger)
-        self.experimenter  = Experimenter(llm, ce_tool, message_logger=self.message_logger, namespace=namespace)
-        self.analyzer      = Analyzer(llm, self.message_logger, namespace)
-        self.improver      = Improver(llm, ce_tool, self.message_logger)
-        self.postprocessor = PostProcessor(llm, self.message_logger)
+        # agent managers (phase-routed when llm_by_phase is set)
+        self.preprocessor  = PreProcessor(_llm_for("preprocess"), self.message_logger)
+        self.hypothesizer  = Hypothesizer(
+            _llm_for("hypothesis"),
+            ce_tool,
+            self.message_logger,
+            fault_refiner_cascade=self.fault_refiner_cascade or None,
+            threshold_cascade=self.threshold_cascade or None,
+            unittest_cascade=self.unittest_cascade or None,
+        )
+        self.experimenter  = Experimenter(
+            _llm_for("experiment", "experiment_plan", "experiment_replan"),
+            ce_tool,
+            message_logger=self.message_logger,
+            namespace=namespace,
+            scope_adjustment_cascade=self.scope_adjustment_cascade or None,
+        )
+        self.analyzer      = Analyzer(_llm_for("analysis"), self.message_logger, namespace)
+        self.improver      = Improver(_llm_for("improvement"), ce_tool, self.message_logger)
+        self.postprocessor = PostProcessor(_llm_for("postprocess"), self.message_logger)
 
     def run_ce_cycle(
         self,
@@ -151,7 +181,72 @@ class ChaosEater:
         agent_logger = AgentLogger(
             llm=self.llm,
             log_path=f"{work_dir}/logs/agent_log.jsonl",
+            llm_by_phase=self.llm_by_phase or None,
         )
+        # Paper / experiment record: every phase → model (full map, not only overrides)
+        def _label_for(*phases: str) -> str:
+            for phase in phases:
+                if self.llm_by_phase and phase in self.llm_by_phase:
+                    return llm_model_label(self.llm_by_phase[phase])
+            return llm_model_label(self.llm)
+
+        effective = {
+            "preprocess": _label_for("preprocess"),
+            "hypothesis": _label_for("hypothesis"),
+            "experiment_plan": _label_for("experiment_plan", "experiment"),
+            "experiment": _label_for("experiment", "experiment_plan"),
+            "experiment_replan": _label_for("experiment_replan", "experiment", "experiment_plan"),
+            "analysis": _label_for("analysis"),
+            "improvement": _label_for("improvement"),
+            "postprocess": _label_for("postprocess"),
+        }
+        cascade_record = None
+        if self.fault_refiner_cascade:
+            cascade_record = {
+                "agent": "fault_refiner",
+                "cheap_model": llm_model_label(self.fault_refiner_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.fault_refiner_cascade["expensive"]),
+                "rule": "cheap first; escalate to expensive on kubectl dry-run failure",
+            }
+        scope_cascade_record = None
+        if self.scope_adjustment_cascade:
+            scope_cascade_record = {
+                "agent": "scrope_adjustment",
+                "cheap_model": llm_model_label(self.scope_adjustment_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.scope_adjustment_cascade["expensive"]),
+                "rule": "cheap first; escalate to expensive on invalid/empty selector",
+            }
+        threshold_cascade_record = None
+        if self.threshold_cascade:
+            threshold_cascade_record = {
+                "agent": "threshold_definition",
+                "cheap_model": llm_model_label(self.threshold_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.threshold_cascade["expensive"]),
+                "rule": "cheap first; escalate to expensive on non-empty-str threshold fail",
+            }
+        unittest_cascade_record = None
+        if self.unittest_cascade:
+            unittest_cascade_record = {
+                "agent": "unittest_writing",
+                "cheap_model": llm_model_label(self.unittest_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.unittest_cascade["expensive"]),
+                "rule": "cheap first; escalate to expensive on empty code or pod fail",
+            }
+        model_routing = {
+            "default_model": llm_model_label(self.llm),
+            # Full explicit assignment for all phases (same as effective).
+            "phase_models": dict(effective),
+            "overrides_only": {
+                phase: llm_model_label(phase_llm)
+                for phase, phase_llm in (self.llm_by_phase or {}).items()
+            },
+            "effective": effective,
+            "cascade_fault_refiner": cascade_record,
+            "cascade_scrope_adjustment": scope_cascade_record,
+            "cascade_threshold": threshold_cascade_record,
+            "cascade_unittest": unittest_cascade_record,
+        }
+        save_json(f"{work_dir}/model_routing.json", model_routing)
         entire_start_time = time.time()
 
         # Restore intermediate data from checkpoint if available

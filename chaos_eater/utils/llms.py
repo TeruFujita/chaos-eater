@@ -1,6 +1,6 @@
 import os
 import requests
-from typing import List, Tuple, Dict, Callable, Iterator, Optional
+from typing import List, Tuple, Dict, Callable, Iterator, Optional, Any
 
 import tiktoken
 import openai
@@ -178,6 +178,44 @@ class LLMLog(BaseModel):
     agent_name: str
     token_usage: TokenUsage
     message_history: List[List[str] | str]
+    # Qualified when possible, e.g. openai/gpt-4o-2024-08-06 (for dual-model / paper records)
+    model_name: Optional[str] = None
+
+
+def qualify_model_name(raw_model: str, provider: str) -> str:
+    """Normalize to provider/model when the raw id has no slash."""
+    if not raw_model:
+        return raw_model
+    if "/" in raw_model:
+        return raw_model
+    if provider == "openai":
+        return f"openai/{raw_model}"
+    if provider == "google":
+        return f"google/{raw_model}"
+    if provider == "anthropic":
+        return f"anthropic/{raw_model}"
+    if provider == "ollama":
+        return f"ollama/{raw_model}"
+    return raw_model
+
+
+def llm_model_label(llm: LLM) -> str:
+    """Best-effort model id string from a LangChain chat model."""
+    if "model" in list(llm.__fields__.keys()):
+        raw = llm.model
+        if "gemini" in str(raw):
+            provider = "google"
+        elif "claude" in str(raw):
+            provider = "anthropic"
+        else:
+            provider = "ollama"
+        return qualify_model_name(str(raw), provider)
+    if "model_name" in list(llm.__fields__.keys()):
+        raw = llm.model_name
+        provider = "openai" if "gpt" in str(raw) else "ollama"
+        return qualify_model_name(str(raw), provider)
+    return "unknown"
+
 
 class LoggingCallback(BaseCallbackHandler):
     def __init__(
@@ -204,6 +242,7 @@ class LoggingCallback(BaseCallbackHandler):
                 self.model_provider = "ollama"
         else:
             raise TypeError(f"Invalid llm: {llm}")
+        self.model_name_qualified = qualify_model_name(str(self.model_name), self.model_provider)
         self.streaming = streaming
         if self.model_provider == "openai" and self.streaming:
             try:
@@ -221,7 +260,8 @@ class LoggingCallback(BaseCallbackHandler):
         self.log = LLMLog(
             agent_name=self.agent_name,
             token_usage=self.token_usage,
-            message_history=self.message_history
+            message_history=self.message_history,
+            model_name=self.model_name_qualified,
         )
 
     def on_llm_start(self, serialized, prompts, **kwargs):
@@ -251,7 +291,8 @@ class LoggingCallback(BaseCallbackHandler):
         self.log = LLMLog(
             agent_name=self.agent_name,
             token_usage=self.token_usage,
-            message_history=self.message_history
+            message_history=self.message_history,
+            model_name=self.model_name_qualified,
         )
 
 import json
@@ -271,9 +312,11 @@ class AgentLogger:
     def __init__(
         self,
         llm: LLM,
-        log_path: str = "./logs/agent_log.jsonl"
+        log_path: str = "./logs/agent_log.jsonl",
+        llm_by_phase: Optional[Dict[str, LLM]] = None,
     ):
         self.llm = llm
+        self.llm_by_phase = dict(llm_by_phase or {})
         self.bundle = LogBundle(logs={}, updated_at=time.time())
         self.log_path = log_path
         self._lock = Lock()
@@ -318,15 +361,47 @@ class AgentLogger:
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
+    def add_cascade_judgment(
+        self,
+        phase: str,
+        judgment: Dict[str, Any],
+    ) -> None:
+        """Research: record cascade escalate / cheap_ok decisions in agent_log.jsonl.
+
+        Expected keys (flexible): agent, action, criterion, reason, from_model, to_model,
+        model, fault / target, attempt, escalated, extra.
+        """
+        if not self.log_path:
+            return
+        event = {
+            "type": "cascade_judgment",
+            "ts": time.time(),
+            "phase": phase,
+            "judgment": dict(judgment),
+        }
+        with self._lock:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
     def get_callback(
         self,
         phase: str,
         agent_name: str,
-        streaming: bool = True
+        streaming: bool = True,
+        llm: Optional[LLM] = None,
     ) -> BaseCallbackHandler:
+        # Explicit llm wins (agent-level cascade). Else phase map, else default.
+        if llm is None:
+            llm = self.llm_by_phase.get(phase, self.llm) if self.llm_by_phase else self.llm
+            # experiment_plan / experiment often share one manager; accept either key.
+            if llm is self.llm and self.llm_by_phase:
+                if phase == "experiment_plan" and "experiment" in self.llm_by_phase:
+                    llm = self.llm_by_phase["experiment"]
+                elif phase == "experiment" and "experiment_plan" in self.llm_by_phase:
+                    llm = self.llm_by_phase["experiment_plan"]
         inner = LoggingCallback(
             agent_name=agent_name,
-            llm=self.llm,
+            llm=llm,
             streaming=streaming
         )
         return AggregatingCallback(

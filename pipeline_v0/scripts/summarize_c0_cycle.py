@@ -14,6 +14,13 @@ def summarize(cycle_dir: Path) -> dict:
         raise SystemExit(f"missing {log}")
     by_phase: dict[str, dict[str, int]] = defaultdict(lambda: {"input": 0, "output": 0, "calls": 0})
     by_agent: Counter[str] = Counter()
+    # agent -> model -> calls / tokens (for dual-model paper records)
+    by_agent_model: dict[str, dict[str, dict[str, int]]] = defaultdict(
+        lambda: defaultdict(lambda: {"calls": 0, "input": 0, "output": 0})
+    )
+    by_phase_model: dict[str, dict[str, dict[str, int]]] = defaultdict(
+        lambda: defaultdict(lambda: {"calls": 0, "input": 0, "output": 0})
+    )
     total_in = total_out = calls = 0
     invent_phases = {
         "preprocessing",
@@ -39,10 +46,17 @@ def summarize(cycle_dir: Path) -> dict:
             tin = int(usage.get("input_tokens") or 0)
             tout = int(usage.get("output_tokens") or 0)
             agent = log_obj.get("agent_name") or "unknown"
+            model = log_obj.get("model_name") or "unknown"
             by_agent[agent] += 1
             by_phase[phase]["input"] += tin
             by_phase[phase]["output"] += tout
             by_phase[phase]["calls"] += 1
+            by_agent_model[agent][model]["calls"] += 1
+            by_agent_model[agent][model]["input"] += tin
+            by_agent_model[agent][model]["output"] += tout
+            by_phase_model[phase][model]["calls"] += 1
+            by_phase_model[phase][model]["input"] += tin
+            by_phase_model[phase][model]["output"] += tout
             total_in += tin
             total_out += tout
             calls += 1
@@ -62,9 +76,16 @@ def summarize(cycle_dir: Path) -> dict:
     if jp.is_file():
         job = json.loads(jp.read_text(encoding="utf-8"))
 
+    routing = {}
+    rp = cycle_dir / "model_routing.json"
+    if rp.is_file():
+        routing = json.loads(rp.read_text(encoding="utf-8"))
+
     return {
         "cycle_dir": str(cycle_dir),
         "model": (job.get("request") or {}).get("model_name"),
+        "phase_models": (job.get("request") or {}).get("phase_models") or routing.get("phase_models"),
+        "model_routing": routing or None,
         "project_path": (job.get("request") or {}).get("project_path"),
         "total_calls": calls,
         "total_input_tokens": total_in,
@@ -75,10 +96,13 @@ def summarize(cycle_dir: Path) -> dict:
         "repair_stack_calls": repair_calls,
         "repair_stack_tokens": repair_in + repair_out,
         "by_phase": dict(by_phase),
+        "by_phase_model": {p: dict(m) for p, m in by_phase_model.items()},
+        "by_agent_model": {a: dict(m) for a, m in by_agent_model.items()},
         "top_agents": by_agent.most_common(15),
         "note": (
             "invent_stack = non-improvement phases (hypothesis/plan/etc). "
-            "repair_stack = improvement/reconfig agents."
+            "repair_stack = improvement/reconfig agents. "
+            "by_agent_model / by_phase_model record which model each agent/phase used."
         ),
     }
 

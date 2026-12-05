@@ -53,6 +53,56 @@ class ChaosEaterJobRequest(BaseModel):
     model_name: str = Field(default="openai/gpt-4o-2024-08-06")
     temperature: float = Field(default=0.0, ge=0.0, le=1.0)
     seed: int = Field(default=42)
+    # Research: optional per-phase model override.
+    # Keys: preprocess | hypothesis | experiment_plan | experiment | analysis | improvement | postprocess
+    # Unlisted phases use model_name.
+    phase_models: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Per-phase model map, e.g. "
+            "{\"hypothesis\":\"openai/gpt-4o-2024-08-06\"} with model_name as default for other phases"
+        ),
+    )
+    # Research cascade: only fault_refiner (refine_fault_params).
+    # cheap first → dry-run fail → expensive. Other agents keep model_name / phase_models.
+    cascade_fault_refiner: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for fault_refiner only. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}. '
+            "expensive_model defaults to model_name when omitted."
+        ),
+    )
+    # Research cascade: only scrope_adjustment (experiment_replan).
+    # cheap first → invalid/empty selector → expensive.
+    cascade_scrope_adjustment: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for scrope_adjustment only. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}. '
+            "expensive_model defaults to model_name when omitted."
+        ),
+    )
+    # Research cascade: threshold_definition (hypothesis steady state).
+    cascade_threshold: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for threshold_definition. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
+        ),
+    )
+    # Research cascade: unittest_writing (hypothesis steady state).
+    cascade_unittest: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for unittest_writing. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
+        ),
+    )
 
     # One-of:
     project_path: Optional[str] = Field(None, description="Local folder containing skaffold.yaml")
@@ -957,13 +1007,157 @@ async def run_chaos_eater_cycle(
         # Logger without Streamlit
         message_logger = FrontendMessageLogger(job_id=job_id)
 
+        # Per-phase LLMs (research). Prefer a full phase→model map in request.phase_models.
+        llm_by_phase = None
+        port = int(os.getenv("CE_PORT", "8000"))
+        if request.phase_models:
+            llm_by_phase = {}
+            for phase, phase_model in request.phase_models.items():
+                if not phase or not phase_model:
+                    continue
+                if phase_model == request.model_name:
+                    llm_by_phase[phase] = llm
+                else:
+                    llm_by_phase[phase] = load_llm(
+                        model_name=phase_model,
+                        temperature=request.temperature,
+                        seed=request.seed,
+                        port=port,
+                    )
+            full_map = {
+                k: getattr(v, "model_name", getattr(v, "model", "?"))
+                for k, v in llm_by_phase.items()
+            }
+            diffs = {
+                k: v for k, v in request.phase_models.items()
+                if v and v != request.model_name
+            }
+            logger.info(
+                "phase_models enabled: default=%s full=%s diffs=%s",
+                request.model_name,
+                full_map,
+                diffs,
+            )
+
+        # Research: fault_refiner-only cascade (cheap → expensive on dry-run fail).
+        fault_refiner_cascade = None
+        if request.cascade_fault_refiner:
+            cheap_name = request.cascade_fault_refiner.get("cheap_model")
+            expensive_name = (
+                request.cascade_fault_refiner.get("expensive_model")
+                or request.model_name
+            )
+            if not cheap_name:
+                raise ValueError("cascade_fault_refiner.cheap_model is required")
+            cheap_llm = (
+                llm
+                if cheap_name == request.model_name
+                else load_llm(
+                    model_name=cheap_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            expensive_llm = (
+                llm
+                if expensive_name == request.model_name
+                else load_llm(
+                    model_name=expensive_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            fault_refiner_cascade = {"cheap": cheap_llm, "expensive": expensive_llm}
+            logger.info(
+                "cascade_fault_refiner enabled: cheap=%s expensive=%s",
+                cheap_name,
+                expensive_name,
+            )
+
+        # Research: scrope_adjustment-only cascade (cheap → expensive on invalid selector).
+        scope_adjustment_cascade = None
+        if request.cascade_scrope_adjustment:
+            cheap_name = request.cascade_scrope_adjustment.get("cheap_model")
+            expensive_name = (
+                request.cascade_scrope_adjustment.get("expensive_model")
+                or request.model_name
+            )
+            if not cheap_name:
+                raise ValueError("cascade_scrope_adjustment.cheap_model is required")
+            cheap_llm = (
+                llm
+                if cheap_name == request.model_name
+                else load_llm(
+                    model_name=cheap_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            expensive_llm = (
+                llm
+                if expensive_name == request.model_name
+                else load_llm(
+                    model_name=expensive_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            scope_adjustment_cascade = {"cheap": cheap_llm, "expensive": expensive_llm}
+            logger.info(
+                "cascade_scrope_adjustment enabled: cheap=%s expensive=%s",
+                cheap_name,
+                expensive_name,
+            )
+
+        def _load_agent_cascade(cfg: Optional[Dict[str, str]], label: str):
+            if not cfg:
+                return None
+            cheap_name = cfg.get("cheap_model")
+            expensive_name = cfg.get("expensive_model") or request.model_name
+            if not cheap_name:
+                raise ValueError(f"{label}.cheap_model is required")
+            cheap_llm = (
+                llm
+                if cheap_name == request.model_name
+                else load_llm(
+                    model_name=cheap_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            expensive_llm = (
+                llm
+                if expensive_name == request.model_name
+                else load_llm(
+                    model_name=expensive_name,
+                    temperature=request.temperature,
+                    seed=request.seed,
+                    port=port,
+                )
+            )
+            logger.info("%s enabled: cheap=%s expensive=%s", label, cheap_name, expensive_name)
+            return {"cheap": cheap_llm, "expensive": expensive_llm}
+
+        threshold_cascade = _load_agent_cascade(request.cascade_threshold, "cascade_threshold")
+        unittest_cascade = _load_agent_cascade(request.cascade_unittest, "cascade_unittest")
+
         # Instance
         chaos_eater = ChaosEater(
             llm=llm,
             ce_tool=ce_tool,
             message_logger=message_logger,
             work_dir="sandbox",
-            namespace=request.namespace
+            namespace=request.namespace,
+            llm_by_phase=llm_by_phase,
+            fault_refiner_cascade=fault_refiner_cascade,
+            scope_adjustment_cascade=scope_adjustment_cascade,
+            threshold_cascade=threshold_cascade,
+            unittest_cascade=unittest_cascade,
         )
         job_manager.chaos_eaters[job_id] = chaos_eater
 

@@ -22,9 +22,38 @@ ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_API = "http://127.0.0.1:8000"
 DEFAULT_MODEL = "openai/gpt-4o-2024-08-06"
+DEFAULT_CASCADE_CHEAP = "openai/gpt-4o-mini-2024-07-18"
 DEFAULT_CTX = "kind-chaos-eater-cluster"
 DEFAULT_INSTRUCT = "The Chaos-Engineering experiment must be completed within 1 minute."
 DEFAULT_SMOKE_ATTEMPTS = 3
+# All CE phases that can hold an LLM (for paper / experiment records).
+# experiment_replan shares the experiment manager LLM but is logged as its own phase.
+ALL_PHASES = (
+    "preprocess",
+    "hypothesis",
+    "experiment_plan",
+    "experiment",
+    "experiment_replan",
+    "analysis",
+    "improvement",
+    "postprocess",
+)
+
+
+def expand_phase_models(default_model: str, overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Fill every phase explicitly (not only 4o overrides)."""
+    out = {phase: default_model for phase in ALL_PHASES}
+    if overrides:
+        for phase, model in overrides.items():
+            if phase and model:
+                out[phase] = model
+        # Keep experiment_replan aligned with experiment unless set explicitly.
+        if "experiment" in overrides and "experiment_replan" not in overrides:
+            out["experiment_replan"] = overrides["experiment"]
+        if "experiment_plan" in overrides and "experiment" not in overrides:
+            # plan override alone should not silently change experiment; leave as-is
+            pass
+    return out
 
 
 def run_shared_smoke(out_dir: Path, *, attempt: int = 1) -> tuple[bool, str]:
@@ -180,6 +209,11 @@ def run_c0(
     out_dir: Path,
     project_path: str = "examples/nginx",
     model_name: str = DEFAULT_MODEL,
+    phase_models: dict[str, str] | None = None,
+    cascade_fault_refiner: dict[str, str] | None = None,
+    cascade_scrope_adjustment: dict[str, str] | None = None,
+    cascade_threshold: dict[str, str] | None = None,
+    cascade_unittest: dict[str, str] | None = None,
     kube_context: str = DEFAULT_CTX,
     ce_instructions: str = DEFAULT_INSTRUCT,
     timeout_s: float = 7200.0,
@@ -250,6 +284,28 @@ def run_c0(
         "execution_mode": "full-auto",
         "approval_agents": [],
     }
+    # Always record the full phase→model map (every phase, not only overrides).
+    body["phase_models"] = expand_phase_models(model_name, phase_models)
+    if cascade_fault_refiner:
+        body["cascade_fault_refiner"] = {
+            "cheap_model": cascade_fault_refiner.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_fault_refiner.get("expensive_model") or model_name,
+        }
+    if cascade_scrope_adjustment:
+        body["cascade_scrope_adjustment"] = {
+            "cheap_model": cascade_scrope_adjustment.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_scrope_adjustment.get("expensive_model") or model_name,
+        }
+    if cascade_threshold:
+        body["cascade_threshold"] = {
+            "cheap_model": cascade_threshold.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_threshold.get("expensive_model") or model_name,
+        }
+    if cascade_unittest:
+        body["cascade_unittest"] = {
+            "cheap_model": cascade_unittest.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_unittest.get("expensive_model") or model_name,
+        }
     slots: dict[str, Any] = {}
     if slot_verify != "llm" or verify_fixtures:
         slots["verify"] = slot_verify
@@ -303,6 +359,65 @@ def main() -> None:
     parser.add_argument("--api", default=DEFAULT_API)
     parser.add_argument("--project-path", default="examples/nginx")
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--phase-model",
+        action="append",
+        default=None,
+        metavar="PHASE=MODEL",
+        help=(
+            "Research dual-model: override model for one phase "
+            "(repeatable). Example: --phase-model hypothesis=openai/gpt-4o-2024-08-06 "
+            "with --model openai/gpt-4o-mini-2024-07-18"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-fault-refiner",
+        action="store_true",
+        help=(
+            "Research: cascade only refine_fault_params "
+            f"(cheap={DEFAULT_CASCADE_CHEAP} → expensive=--model on dry-run fail)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-scrope-adjustment",
+        action="store_true",
+        help=(
+            "Research: cascade only scrope_adjustment "
+            f"(cheap={DEFAULT_CASCADE_CHEAP} → expensive=--model on invalid selector)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-threshold",
+        action="store_true",
+        help=(
+            "Research: cascade threshold_definition "
+            "(cheap → expensive on non-empty-str threshold fail)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-unittest",
+        action="store_true",
+        help=(
+            "Research: cascade unittest_writing "
+            "(cheap → expensive on empty code or pod fail)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-cheap-model",
+        default=DEFAULT_CASCADE_CHEAP,
+        help=(
+            f"Cheap model for cascade flags (default {DEFAULT_CASCADE_CHEAP})"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-expensive-model",
+        default=None,
+        help=(
+            "Expensive model for cascade flags. "
+            "Default: --model. Use with --model mini to keep phases mini "
+            "while escalating cascade slots to 4o."
+        ),
+    )
     parser.add_argument("--kube-context", default=DEFAULT_CTX)
     parser.add_argument("--timeout-s", type=float, default=7200.0)
     parser.add_argument("--poll-s", type=float, default=15.0)
@@ -355,11 +470,41 @@ def main() -> None:
         help="Disable kind/API heal between smoke failures",
     )
     args = parser.parse_args()
+    phase_models: dict[str, str] | None = None
+    if args.phase_model:
+        phase_models = {}
+        for item in args.phase_model:
+            if "=" not in item:
+                raise SystemExit(f"--phase-model must be PHASE=MODEL, got: {item}")
+            phase, model = item.split("=", 1)
+            phase, model = phase.strip(), model.strip()
+            if not phase or not model:
+                raise SystemExit(f"--phase-model must be PHASE=MODEL, got: {item}")
+            phase_models[phase] = model
+    cascade_expensive = args.cascade_expensive_model or args.model
+
+    def _cascade_cfg(enabled: bool) -> dict[str, str] | None:
+        if not enabled:
+            return None
+        return {
+            "cheap_model": args.cascade_cheap_model,
+            "expensive_model": cascade_expensive,
+        }
+
+    cascade_fault_refiner = _cascade_cfg(args.cascade_fault_refiner)
+    cascade_scrope_adjustment = _cascade_cfg(args.cascade_scrope_adjustment)
+    cascade_threshold = _cascade_cfg(args.cascade_threshold)
+    cascade_unittest = _cascade_cfg(args.cascade_unittest)
     summary = run_c0(
         api=args.api,
         out_dir=Path(args.out_dir),
         project_path=args.project_path,
         model_name=args.model,
+        phase_models=phase_models,
+        cascade_fault_refiner=cascade_fault_refiner,
+        cascade_scrope_adjustment=cascade_scrope_adjustment,
+        cascade_threshold=cascade_threshold,
+        cascade_unittest=cascade_unittest,
         kube_context=args.kube_context,
         timeout_s=args.timeout_s,
         poll_s=args.poll_s,

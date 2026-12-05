@@ -18,7 +18,9 @@ class FaultDefiner:
         ce_tool: CEToolBase,
         message_logger: MessageLogger,
         test_dir: str = "sandbox/unit_test",
-        namespace: str = "chaos-eater"
+        namespace: str = "chaos-eater",
+        refiner_llm: Optional[LLM] = None,
+        refiner_escalate_llm: Optional[LLM] = None,
     ) -> None:
         self.llm = llm
         self.ce_tool = ce_tool
@@ -27,7 +29,14 @@ class FaultDefiner:
         self.namespace = namespace
         # agents
         self.fault_scenario_agent = FaultScenarioAgent(llm, ce_tool, message_logger)
-        self.refiner = FaultRefiner(llm, ce_tool, message_logger)
+        # Research cascade: refiner_llm=cheap, refiner_escalate_llm=expensive.
+        # When unset, refiner uses the same llm as the rest of fault definition.
+        self.refiner = FaultRefiner(
+            refiner_llm or llm,
+            ce_tool,
+            message_logger,
+            escalate_llm=refiner_escalate_llm,
+        )
 
     def convert_steady_state_to_str(self, steady_states: List[Dict[str, str]]) -> str:
         steady_state_str = ""

@@ -1,13 +1,16 @@
 import os
 import copy
-from typing import List, Literal, Optional, Tuple
+import json
+import time
+from pathlib import Path
+from typing import List, Literal, Optional, Tuple, Dict, Any
 
 from .experiment_plan_agent import ChaosExperimentPlan
 from ...ce_tools.ce_tool_base import CEToolBase
 from ...ce_tools.chaosmesh.faults.selectors import Selectors
 from ...hypothesis.steady_states.llm_agents.utils import Inspection, run_pod
 from ...utils.wrappers import LLM, LLMBaseModel, LLMField
-from ...utils.llms import build_json_agent, AgentLogger
+from ...utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ...utils.functions import (
     file_list_to_str,
     dict_to_str,
@@ -108,13 +111,20 @@ class ExperimentRePlanAgent:
         ce_tool: CEToolBase,
         message_logger: MessageLogger,
         test_dir: str = "sandbox/unit_test",
-        namespace: str = "chaos-eater"
+        namespace: str = "chaos-eater",
+        escalate_llm: Optional[LLM] = None,
+        scope_cheap_llm: Optional[LLM] = None,
     ) -> None:
+        # Phase llm for unittest / default replan. Cascade is scrope_adjustment-only:
+        # scope_cheap_llm first → escalate_llm on invalid selector.
         self.llm = llm
+        self.escalate_llm = escalate_llm
+        self.scope_cheap_llm = scope_cheap_llm
         self.ce_tool = ce_tool
         self.message_logger = message_logger
         self.test_dir = test_dir
         self.namespace = namespace
+        self.cascade_events: List[Dict[str, Any]] = []
         # Store base messages for retry support
         self.base_messages_scope: List[Tuple[str, str]] = [
             ("system", SYS_ADJUST_SCOPE),
@@ -124,6 +134,77 @@ class ExperimentRePlanAgent:
             ("system", SYS_ADJUST_UNITTEST),
             ("human", USER_ADJUST_UNITTEST)
         ]
+
+    def _record_scope_cascade(
+        self,
+        event: Dict[str, Any],
+        work_dir: str,
+        agent_logger: Optional[AgentLogger] = None,
+    ) -> None:
+        event.setdefault("agent", "scrope_adjustment")
+        event.setdefault("phase", "experiment_replan")
+        event.setdefault("criterion", "selector_nonempty_valid")
+        if "reason" not in event:
+            action = event.get("action")
+            if action == "cheap_ok":
+                event["reason"] = "selector produced by cheap model passed validation; no escalate"
+            elif action == "expensive_ok":
+                event["reason"] = "selector accepted after escalate to expensive model"
+            elif action == "escalate":
+                event["reason"] = "cheap model selector invalid/empty; escalate to expensive"
+            else:
+                event["reason"] = str(action)
+        self.cascade_events.append(event)
+        try:
+            cycle_dir = Path(work_dir).resolve()
+            # work_dir is cycle root for replan_experiment
+            path = cycle_dir / "cascade_events.jsonl"
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            cheap = self.scope_cheap_llm or self.llm
+            summary = {
+                "agent": "scrope_adjustment",
+                "enabled": self.escalate_llm is not None,
+                "cheap_model": llm_model_label(cheap),
+                "expensive_model": llm_model_label(self.escalate_llm) if self.escalate_llm else None,
+                "criterion": "selector_nonempty_valid",
+                "events": list(self.cascade_events),
+                "escalate_count": sum(1 for e in self.cascade_events if e.get("action") == "escalate"),
+                "cheap_ok_count": sum(1 for e in self.cascade_events if e.get("action") == "cheap_ok"),
+                "expensive_ok_count": sum(
+                    1 for e in self.cascade_events if e.get("action") == "expensive_ok"
+                ),
+            }
+            (cycle_dir / "cascade_summary_scrope_adjustment.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if agent_logger is not None:
+                agent_logger.add_cascade_judgment("experiment_replan", event)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _selector_ok(selector: Any) -> Tuple[bool, str]:
+        if selector is None:
+            return False, "selector is None"
+        if isinstance(selector, str):
+            s = selector.strip()
+            if not s or s.lower() in {"none", "null"}:
+                return False, "selector string empty/null"
+            return True, "selector string non-empty"
+        if isinstance(selector, dict):
+            if len(selector) == 0:
+                return False, "selector dict empty"
+            return True, "selector dict non-empty"
+        # Pydantic / object from JSON agent
+        try:
+            data = selector.dict() if hasattr(selector, "dict") else dict(selector)
+            if not data:
+                return False, "selector object empty"
+            return True, "selector object non-empty"
+        except Exception:
+            return True, "selector present (opaque)"
 
     def _escape_braces(self, text: str) -> str:
         """Escape curly braces for LangChain template."""
@@ -185,12 +266,20 @@ class ExperimentRePlanAgent:
         # replan the fault scope
         #------------------------
         self.message_logger.write("#### Adjusting the scopes of fault injections")
+        if self.escalate_llm is not None:
+            cheap = self.scope_cheap_llm or self.llm
+            self.message_logger.write(
+                f"Research cascade on scrope_adjustment: "
+                f"cheap={llm_model_label(cheap)} → "
+                f"expensive={llm_model_label(self.escalate_llm)} on invalid selector"
+            )
         self.replan_scope(
             experiment=prev_experiment,
             experiment_plan=new_experiment_plan,
             prev_k8s_yamls=prev_k8s_yamls,
             curr_k8s_yamls=curr_k8s_yamls,
-            agent_logger=agent_logger
+            agent_logger=agent_logger,
+            work_dir=work_dir,
         )
 
         #----------------------
@@ -209,39 +298,126 @@ class ExperimentRePlanAgent:
 
         return ChaosExperimentPlan(**new_experiment_plan)
     
+    def _stream_scope_once(
+        self,
+        *,
+        llm: LLM,
+        experiment,
+        fault_injection: dict,
+        prev_k8s_yamls: List[File],
+        curr_k8s_yamls: List[File],
+        agent_logger: Optional[AgentLogger],
+    ) -> Any:
+        scope_messages = self._build_messages(self.base_messages_scope, None)
+        scope_agent = build_json_agent(
+            llm=llm,
+            chat_messages=scope_messages,
+            pydantic_object=NewScope,
+            is_async=False,
+        )
+        cb = agent_logger and agent_logger.get_callback(
+            phase="experiment_replan",
+            agent_name="scrope_adjustment",
+            llm=llm,
+        )
+        self.message_logger.write("Current fault injection settings:")
+        self.message_logger.write(f"{self.get_fault_str(fault_injection)}")
+        selector = None
+        text = ""
+        for response in scope_agent.stream({
+            "prev_k8s_yamls": file_list_to_str(prev_k8s_yamls),
+            "experiment_plan": experiment.to_str(),
+            "curr_k8s_yamls": file_list_to_str(curr_k8s_yamls),
+            "curr_fault_injection": self.get_fault_str(fault_injection)},
+            {"callbacks": [cb]} if cb else {}
+        ):
+            text = ""
+            if (thought := response.get("thought")) is not None:
+                text += f"{thought}\n"
+            if (sel := response.get("selector")) is not None:
+                selector = sel
+                text += "Next fault injection scope:\n"
+                text += f"{selector}"
+            self.message_logger.stream(text or "")
+        self.message_logger.stream(text or "", final=True)
+        return selector
+
     def replan_scope(
         self,
         experiment,
         experiment_plan: dict,
         prev_k8s_yamls: List[File],
         curr_k8s_yamls: List[File],
-        agent_logger: Optional[AgentLogger] = None
+        agent_logger: Optional[AgentLogger] = None,
+        work_dir: str = "sandbox",
     ) -> None:
         fault_injections = experiment_plan["fault_injection"]["fault_injection"]
-        for fault_injection in fault_injections:
-            cb = agent_logger and agent_logger.get_callback(
-                phase="experiment_replan",
-                agent_name="scrope_adjustment"
+        cheap_llm = self.scope_cheap_llm or self.llm
+        for idx, fault_injection in enumerate(fault_injections):
+            # Cascade on: start cheap. Cascade off: phase llm only.
+            active_llm = cheap_llm if self.escalate_llm is not None else self.llm
+            escalated = False
+            selector = self._stream_scope_once(
+                llm=active_llm,
+                experiment=experiment,
+                fault_injection=fault_injection,
+                prev_k8s_yamls=prev_k8s_yamls,
+                curr_k8s_yamls=curr_k8s_yamls,
+                agent_logger=agent_logger,
             )
-            self.message_logger.write("Current fault injection settings:")
-            self.message_logger.write(f"{self.get_fault_str(fault_injection)}")
-            for response in self.scope_agent.stream({
-                "prev_k8s_yamls": file_list_to_str(prev_k8s_yamls),
-                "experiment_plan": experiment.to_str(),
-                "curr_k8s_yamls": file_list_to_str(curr_k8s_yamls),
-                "curr_fault_injection": self.get_fault_str(fault_injection)},
-                {"callbacks": [cb]} if cb else {}
-            ):
-                text = ""
-                if (thought := response.get("thought")) is not None:
-                    text += f"{thought}\n"
-                if (selector := response.get("selector")) is not None:
-                    text += "Next fault injection scope:\n"
-                    text += f"{selector}"
-                self.message_logger.stream(text)
-            self.message_logger.stream(text, final=True)
-            
-            # change the scope
+            ok, detail = self._selector_ok(selector)
+            if self.escalate_llm is not None and not ok and not escalated:
+                escalated = True
+                self._record_scope_cascade(
+                    {
+                        "ts": time.time(),
+                        "action": "escalate",
+                        "fault_index": idx,
+                        "fault_name": fault_injection.get("name"),
+                        "attempt": 1,
+                        "from_model": llm_model_label(cheap_llm),
+                        "to_model": llm_model_label(self.escalate_llm),
+                        "model": llm_model_label(self.escalate_llm),
+                        "escalated": True,
+                        "selector_ok": False,
+                        "detail": detail,
+                    },
+                    work_dir,
+                    agent_logger=agent_logger,
+                )
+                self.message_logger.write(
+                    f"Cascade escalate scrope_adjustment fault#{idx} → "
+                    f"{llm_model_label(self.escalate_llm)} ({detail})"
+                )
+                active_llm = self.escalate_llm
+                selector = self._stream_scope_once(
+                    llm=active_llm,
+                    experiment=experiment,
+                    fault_injection=fault_injection,
+                    prev_k8s_yamls=prev_k8s_yamls,
+                    curr_k8s_yamls=curr_k8s_yamls,
+                    agent_logger=agent_logger,
+                )
+                ok, detail = self._selector_ok(selector)
+            if self.escalate_llm is not None:
+                self._record_scope_cascade(
+                    {
+                        "ts": time.time(),
+                        "action": "cheap_ok" if not escalated else ("expensive_ok" if ok else "expensive_fail"),
+                        "fault_index": idx,
+                        "fault_name": fault_injection.get("name"),
+                        "attempt": 2 if escalated else 1,
+                        "model": llm_model_label(active_llm),
+                        "from_model": llm_model_label(cheap_llm),
+                        "to_model": llm_model_label(self.escalate_llm) if escalated else None,
+                        "escalated": escalated,
+                        "selector_ok": ok,
+                        "detail": detail,
+                    },
+                    work_dir,
+                    agent_logger=agent_logger,
+                )
+            # Keep prior behavior if still invalid: assign whatever we got (may be None).
             fault_injection["params"]["selector"] = selector
 
     def get_fault_str(self, fault_injection: dict) -> str:

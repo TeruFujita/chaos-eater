@@ -1,11 +1,13 @@
+import time
 import yaml
 import json
+from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional, Iterable
 
 from ...steady_states.steady_state_definer import SteadyStates
 from ....ce_tools.ce_tool_base import CEToolBase
 from ....utils.wrappers import LLM, BaseModel
-from ....utils.llms import build_json_agent, AgentLogger
+from ....utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ....utils.functions import (
     render_jinja_template,
     write_file,
@@ -87,16 +89,76 @@ class FaultRefiner:
         self,
         llm: LLM,
         ce_tool: CEToolBase,
-        output_emitter: MessageLogger
+        output_emitter: MessageLogger,
+        escalate_llm: Optional[LLM] = None,
     ) -> None:
+        # Primary llm: cheap model when research cascade is on; else normal hypothesis llm.
         self.llm = llm
+        # Escalate target after dry-run failure (research cascade). None = no cascade.
+        self.escalate_llm = escalate_llm
         self.ce_tool = ce_tool
         self.output_emitter = output_emitter
+        self.cascade_events: List[Dict[str, Any]] = []
         # Store base messages for retry support
         self.base_messages: List[Tuple[str, str]] = [
             ("system", SYS_REFINE_FAULT),
             ("human", USER_REFINE_FAULT)
         ]
+
+    def _record_cascade_event(
+        self,
+        event: Dict[str, Any],
+        work_dir: str,
+        agent_logger: Optional[AgentLogger] = None,
+    ) -> None:
+        """Append cascade judgment to cycle files and agent_log.jsonl."""
+        # Normalize research judgment fields for paper / later agents.
+        event.setdefault("agent", "fault_refiner")
+        event.setdefault("phase", "hypothesis")
+        event.setdefault(
+            "criterion",
+            "kubectl_apply_dry_run_server",
+        )
+        if "reason" not in event:
+            action = event.get("action")
+            if action == "cheap_ok":
+                event["reason"] = "dry-run passed on cheap model; no escalate"
+            elif action == "expensive_ok":
+                event["reason"] = "dry-run passed after escalate to expensive model"
+            elif action == "escalate":
+                event["reason"] = "dry-run failed on cheap model; escalate to expensive"
+            else:
+                event["reason"] = str(action)
+        self.cascade_events.append(event)
+        try:
+            # work_dir is typically <cycle>/hypothesis/faults
+            cycle_dir = Path(work_dir).resolve().parents[1]
+            path = cycle_dir / "cascade_events.jsonl"
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            summary = {
+                "agent": "fault_refiner",
+                "enabled": self.escalate_llm is not None,
+                "cheap_model": llm_model_label(self.llm),
+                "expensive_model": llm_model_label(self.escalate_llm) if self.escalate_llm else None,
+                "criterion": "kubectl_apply_dry_run_server",
+                "events": list(self.cascade_events),
+                "escalate_count": sum(1 for e in self.cascade_events if e.get("action") == "escalate"),
+                "cheap_ok_count": sum(1 for e in self.cascade_events if e.get("action") == "cheap_ok"),
+                "expensive_ok_count": sum(
+                    1 for e in self.cascade_events if e.get("action") == "expensive_ok"
+                ),
+            }
+            (cycle_dir / "cascade_summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            # Also mirror into the main agent log stream.
+            if agent_logger is not None:
+                agent_logger.add_cascade_judgment("hypothesis", event)
+        except Exception:
+            # Cascade recording must not break the CE cycle.
+            pass
 
     def _escape_braces(self, text: str) -> str:
         """Escape curly braces for LangChain template."""
@@ -131,14 +193,20 @@ class FaultRefiner:
         retry_context: Optional[dict] = None
     ) -> FaultScenario:
         self.output_emitter.write("##### ⚙ Detailed fault parameters")
+        if self.escalate_llm is not None:
+            self.output_emitter.write(
+                f"Research cascade on fault_refiner: "
+                f"cheap={llm_model_label(self.llm)} → "
+                f"expensive={llm_model_label(self.escalate_llm)} on dry-run fail"
+            )
         faults_ = []
         for para_faults in fault_scenario["faults"]:
             para_faults_ = []
             faults_.append(para_faults_)
             for fault in para_faults:
-                #-----------------------
-                # generate fault params
-                #-----------------------
+                # First attempt: primary (cheap when cascade enabled)
+                active_llm = self.llm
+                escalated = False
                 refined_prams = self.refine_fault(
                     user_input=user_input,
                     ce_instructions=ce_instructions,
@@ -146,11 +214,9 @@ class FaultRefiner:
                     fault_scenario=self.convert_fault_senario_to_str(fault_scenario),
                     fault=fault,
                     agent_logger=agent_logger,
-                    retry_context=retry_context
+                    retry_context=retry_context,
+                    llm=active_llm,
                 )
-                #-----------------------
-                # validate fault params
-                #-----------------------
                 is_valid = False
                 mod_count = 0
                 output_history = [refined_prams]
@@ -160,8 +226,48 @@ class FaultRefiner:
                     mod_count += 1
                     is_valid, msg = self.verify_fault_params(fault, refined_prams, work_dir)
                     if is_valid:
+                        if self.escalate_llm is not None:
+                            self._record_cascade_event(
+                                {
+                                    "ts": time.time(),
+                                    "action": "cheap_ok" if not escalated else "expensive_ok",
+                                    "fault": fault.get("name"),
+                                    "attempt": mod_count,
+                                    "model": llm_model_label(active_llm),
+                                    "from_model": llm_model_label(self.llm),
+                                    "to_model": None if not escalated else llm_model_label(self.escalate_llm),
+                                    "escalated": escalated,
+                                    "dry_run_ok": True,
+                                },
+                                work_dir,
+                                agent_logger=agent_logger,
+                            )
                         break
                     error_history.append(limit_string_length(msg))
+                    # Dry-run failed: escalate once to expensive model if configured.
+                    if self.escalate_llm is not None and not escalated:
+                        escalated = True
+                        active_llm = self.escalate_llm
+                        self._record_cascade_event(
+                            {
+                                "ts": time.time(),
+                                "action": "escalate",
+                                "fault": fault.get("name"),
+                                "attempt": mod_count,
+                                "from_model": llm_model_label(self.llm),
+                                "to_model": llm_model_label(self.escalate_llm),
+                                "model": llm_model_label(self.escalate_llm),
+                                "escalated": True,
+                                "dry_run_ok": False,
+                                "error_preview": str(msg)[:500],
+                            },
+                            work_dir,
+                            agent_logger=agent_logger,
+                        )
+                        self.output_emitter.write(
+                            f"Cascade escalate fault_refiner `{fault.get('name')}` → "
+                            f"{llm_model_label(self.escalate_llm)}"
+                        )
                     refined_prams = self.refine_fault(
                         user_input=user_input,
                         ce_instructions=ce_instructions,
@@ -170,12 +276,10 @@ class FaultRefiner:
                         fault=fault,
                         output_history=output_history,
                         error_history=error_history,
-                        agent_logger=agent_logger
+                        agent_logger=agent_logger,
+                        llm=active_llm,
                     )
                     output_history.append(refined_prams)
-                #---------------------- 
-                # add the valid params
-                #----------------------
                 para_faults_.append(Fault(
                     name=fault["name"],
                     name_id=fault["name_id"],
@@ -197,14 +301,17 @@ class FaultRefiner:
         output_history: List[dict] = [],
         error_history: List[str] = [],
         agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        llm: Optional[LLM] = None,
     ) -> Dict[str, Any]:
         #----------------
         # initialization
         #----------------
+        active_llm = llm or self.llm
         cb = agent_logger and agent_logger.get_callback(
             phase="hypothesis",
-            agent_name=f"refine_fault_params_{len(output_history)}"
+            agent_name=f"refine_fault_params_{len(output_history)}",
+            llm=active_llm,
         )
 
         #----------------------
@@ -219,7 +326,7 @@ class FaultRefiner:
         # build an agent
         fault_params = self.ce_tool.get_fault_params(fault["name"])
         agent = build_json_agent(
-            llm=self.llm,
+            llm=active_llm,
             chat_messages=chat_messages,
             pydantic_object=fault_params,
             is_async=False

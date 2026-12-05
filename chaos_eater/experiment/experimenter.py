@@ -103,6 +103,7 @@ class Experimenter:
         test_dir: str = "sandbox/unit_test",
         chaos_dir: str = "sandbox/",
         namespace: str = "chaos-eater",
+        scope_adjustment_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         # llm
         self.llm = llm
@@ -116,6 +117,8 @@ class Experimenter:
         self.namespace = namespace
         self.experiment_plan = None
         self.workflow = None
+        # Research: optional scrope_adjustment-only cascade {cheap, expensive}.
+        self.scope_adjustment_cascade = dict(scope_adjustment_cascade or {})
         # agents
         self.experiment_plan_agent = ExperimentPlanAgent(
             llm=llm,
@@ -123,12 +126,15 @@ class Experimenter:
             message_logger=message_logger,
             test_dir=test_dir,
             namespace=namespace)
+        cascade = self.scope_adjustment_cascade
         self.experiment_replan_agent = ExperimentRePlanAgent(
             llm=llm,
             ce_tool=ce_tool,
             message_logger=message_logger,
             test_dir=test_dir,
-            namespace=namespace
+            namespace=namespace,
+            scope_cheap_llm=cascade.get("cheap"),
+            escalate_llm=cascade.get("expensive"),
         )
         # algortihms
         self.plan2workflow_converter = Plan2WorkflowConverter()

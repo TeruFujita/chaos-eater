@@ -84,18 +84,33 @@ class SteadyStateDefiner:
         message_logger: MessageLogger,
         test_dir: str = "sandbox/unit_test",
         namespace: str = "chaos-eater",
-        max_mod_loop: int = 5
+        max_mod_loop: int = 5,
+        threshold_cascade: Optional[Dict[str, LLM]] = None,
+        unittest_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         self.llm = llm
         self.message_logger = message_logger
         self.test_dir = test_dir
         self.namespace = namespace
         self.max_mod_loop = max_mod_loop
+        # Research cascades (optional): {cheap, expensive} for threshold / unittest only.
+        th = threshold_cascade or {}
+        ut = unittest_cascade or {}
         # agents
         self.draft_agent      = SteadyStateDraftAgent(llm, message_logger)
         self.inspection_agent = InspectionAgent(llm, message_logger, namespace)
-        self.threshold_agent  = ThresholdAgent(llm, message_logger)
-        self.unittest_agent   = UnittestAgent(llm, message_logger)
+        self.threshold_agent  = ThresholdAgent(
+            llm,
+            message_logger,
+            cheap_llm=th.get("cheap"),
+            escalate_llm=th.get("expensive"),
+        )
+        self.unittest_agent   = UnittestAgent(
+            llm,
+            message_logger,
+            cheap_llm=ut.get("cheap"),
+            escalate_llm=ut.get("expensive"),
+        )
         self.completion_check_agent = SteadyStateCompletionCheckAgent(llm, message_logger)
 
     def define_steady_states(
@@ -171,8 +186,8 @@ class SteadyStateDefiner:
 
             iteration_runner.add_step(AgentStep(
                 name=f"threshold_agent_{ss_idx}",
-                run_fn=lambda draft, inspection, retry_context=None, input_data=input_data, steady_states=steady_states, agent_logger=agent_logger: self._run_threshold(
-                    input_data, draft, inspection, steady_states, agent_logger, retry_context
+                run_fn=lambda draft, inspection, retry_context=None, input_data=input_data, steady_states=steady_states, agent_logger=agent_logger, work_dir=work_dir: self._run_threshold(
+                    input_data, draft, inspection, steady_states, agent_logger, retry_context, work_dir
                 ),
                 output_key="threshold",
                 depends_on=["draft", "inspection"],
@@ -296,7 +311,8 @@ class SteadyStateDefiner:
         inspection: Inspection,
         predefined_steady_states: SteadyStates,
         agent_logger: Optional[AgentLogger],
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> Dict[str, str]:
         """Run threshold agent to define threshold."""
         # Deserialize inspection if it's a dict (from checkpoint)
@@ -308,7 +324,8 @@ class SteadyStateDefiner:
             inspection=inspection,
             predefined_steady_states=predefined_steady_states,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )
 
     def _run_unittest(

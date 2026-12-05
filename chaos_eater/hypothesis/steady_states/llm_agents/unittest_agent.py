@@ -1,11 +1,13 @@
 import os
 import json
-from typing import List, Dict, Optional, Tuple
+import time
+from pathlib import Path
+from typing import Any, List, Dict, Optional, Tuple
 
 from .utils import run_pod, Inspection
 from ....preprocessing.preprocessor import ProcessedData
 from ....utils.wrappers import LLM, LLMBaseModel, LLMField
-from ....utils.llms import build_json_agent, AgentLogger
+from ....utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ....utils.schemas import File
 from ....utils.functions import write_file, read_file, copy_file, sanitize_filename, MessageLogger
 from ....utils.constants import UNITTEST_BASE_PY_PATH
@@ -98,10 +100,19 @@ class UnittestAgent:
     def __init__(
         self,
         llm: LLM,
-        message_logger: MessageLogger
+        message_logger: MessageLogger,
+        escalate_llm: Optional[LLM] = None,
+        cheap_llm: Optional[LLM] = None,
     ) -> None:
+        # Phase / default llm. Cascade: cheap first; escalate on empty code or
+        # first execution failure, then stay on expensive for rewrite loop.
         self.llm = llm
+        self.cheap_llm = cheap_llm
+        self.escalate_llm = escalate_llm
         self.message_logger = message_logger
+        self.cascade_events: List[Dict[str, Any]] = []
+        self._cascade_escalated = False
+        self._active_llm: Optional[LLM] = None
         # Store base messages for retry support (k8s and k6 variants)
         self.base_messages_k8s: List[Tuple[str, str]] = [
             ("system", SYS_WRITE_K8S_UNITTEST),
@@ -111,6 +122,56 @@ class UnittestAgent:
             ("system", SYS_WRITE_K6_UNITTEST),
             ("human", USER_WRITE_K6_UNITTEST)
         ]
+
+    def _record_cascade(
+        self,
+        event: Dict[str, Any],
+        work_dir: Optional[str],
+        agent_logger: Optional[AgentLogger] = None,
+    ) -> None:
+        event.setdefault("agent", "unittest_writing")
+        event.setdefault("phase", "hypothesis")
+        event.setdefault("criterion", "nonempty_code_or_pod_pass")
+        if "reason" not in event:
+            action = event.get("action")
+            if action == "cheap_ok":
+                event["reason"] = "cheap model produced runnable unittest; no escalate"
+            elif action == "expensive_ok":
+                event["reason"] = "unittest accepted after escalate to expensive model"
+            elif action == "escalate":
+                event["reason"] = event.get("detail") or "escalate to expensive model"
+            else:
+                event["reason"] = str(action)
+        self.cascade_events.append(event)
+        try:
+            if not work_dir:
+                return
+            cycle_dir = Path(work_dir).resolve().parent
+            path = cycle_dir / "cascade_events.jsonl"
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            cheap = self.cheap_llm or self.llm
+            summary = {
+                "agent": "unittest_writing",
+                "enabled": self.escalate_llm is not None,
+                "cheap_model": llm_model_label(cheap),
+                "expensive_model": llm_model_label(self.escalate_llm) if self.escalate_llm else None,
+                "criterion": "nonempty_code_or_pod_pass",
+                "events": list(self.cascade_events),
+                "escalate_count": sum(1 for e in self.cascade_events if e.get("action") == "escalate"),
+                "cheap_ok_count": sum(1 for e in self.cascade_events if e.get("action") == "cheap_ok"),
+                "expensive_ok_count": sum(
+                    1 for e in self.cascade_events if e.get("action") == "expensive_ok"
+                ),
+            }
+            (cycle_dir / "cascade_summary_unittest.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if agent_logger is not None:
+                agent_logger.add_cascade_judgment("hypothesis", event)
+        except Exception:
+            pass
 
     def _escape_braces(self, text: str) -> str:
         """Escape curly braces for LangChain template."""
@@ -156,6 +217,16 @@ class UnittestAgent:
         error_history = []
         fname_prefix = f'unittest_{sanitize_filename(steady_state_draft["name"])}'
         self.message_logger.write("#### 📄 Unit test to validate the steady state")
+        cheap = self.cheap_llm or self.llm
+        self._cascade_escalated = False
+        self._active_llm = cheap if self.escalate_llm is not None else self.llm
+        if self.escalate_llm is not None:
+            self.message_logger.write(
+                f"Research cascade on unittest_writing: "
+                f"cheap={llm_model_label(cheap)} → "
+                f"expensive={llm_model_label(self.escalate_llm)} "
+                f"on empty code or pod fail"
+            )
 
         #---------------
         # first attempt
@@ -167,7 +238,9 @@ class UnittestAgent:
             predefined_steady_states=predefined_steady_states,
             fname_prefix=fname_prefix,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
+            llm=self._active_llm,
         )
 
         #---------------------------------------------------------
@@ -207,8 +280,51 @@ class UnittestAgent:
 
             # validation
             if returncode == 0:
+                if self.escalate_llm is not None:
+                    self._record_cascade(
+                        {
+                            "ts": time.time(),
+                            "action": "expensive_ok" if self._cascade_escalated else "cheap_ok",
+                            "attempt": mod_count + 1,
+                            "model": llm_model_label(self._active_llm or self.llm),
+                            "from_model": llm_model_label(cheap),
+                            "to_model": llm_model_label(self.escalate_llm) if self._cascade_escalated else None,
+                            "escalated": self._cascade_escalated,
+                            "detail": "pod unittest passed",
+                            "steady_state": steady_state_draft.get("name") if isinstance(steady_state_draft, dict) else None,
+                        },
+                        work_dir,
+                        agent_logger=agent_logger,
+                    )
                 break
             error_history.append(console_log)
+
+            # Cascade: first pod fail on cheap → escalate and rewrite with expensive.
+            if (
+                self.escalate_llm is not None
+                and not self._cascade_escalated
+            ):
+                self._cascade_escalated = True
+                self._active_llm = self.escalate_llm
+                self._record_cascade(
+                    {
+                        "ts": time.time(),
+                        "action": "escalate",
+                        "attempt": mod_count + 1,
+                        "from_model": llm_model_label(cheap),
+                        "to_model": llm_model_label(self.escalate_llm),
+                        "model": llm_model_label(self.escalate_llm),
+                        "escalated": True,
+                        "detail": "pod unittest failed on cheap model; escalate to expensive",
+                        "steady_state": steady_state_draft.get("name") if isinstance(steady_state_draft, dict) else None,
+                    },
+                    work_dir,
+                    agent_logger=agent_logger,
+                )
+                self.message_logger.write(
+                    f"Cascade escalate unittest_writing → "
+                    f"{llm_model_label(self.escalate_llm)} (pod fail)"
+                )
 
             # assert mod_count and increment count
             assert mod_count < max_retries, f"MAX_MOD_COUNT_EXCEEDED: {max_retries}"
@@ -224,7 +340,9 @@ class UnittestAgent:
                 mod_count=mod_count,
                 output_history=output_history,
                 error_history=error_history,
-                agent_logger=agent_logger
+                agent_logger=agent_logger,
+                work_dir=work_dir,
+                llm=self._active_llm,
             )
         
         #----------
@@ -248,11 +366,15 @@ class UnittestAgent:
         output_history: List[Dict[str, str]] = [],
         error_history: List[str] = [],
         agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
+        llm: Optional[LLM] = None,
     ) -> Dict[str, str]:
+        active_llm = llm or self._active_llm or self.llm
         cb = agent_logger and agent_logger.get_callback(
             phase="hypothesis",
-            agent_name=f"unittest_writing_{len(output_history)}"
+            agent_name=f"unittest_writing_{len(output_history)}",
+            llm=active_llm,
         )
 
         #----------------------
@@ -266,7 +388,7 @@ class UnittestAgent:
             chat_messages.append(("human", USER_REWRITE_UNITTEST.replace("{error_message}", error.replace('{', '{{').replace('}', '}}'))))
         # build agent with the updated chat messages
         agent = build_json_agent(
-            llm=self.llm,
+            llm=active_llm,
             chat_messages=chat_messages,
             pydantic_object=PythonUnitTest if inspection.tool_type == "k8s" else K6UnitTest,
             is_async=False
@@ -275,6 +397,9 @@ class UnittestAgent:
         #----------------------
         # generate a unit test
         #----------------------
+        thought = ""
+        code = ""
+        text = ""
         for responce in agent.stream({
             "steady_state_name": steady_state_draft["name"],
             "steady_state_thought": steady_state_draft["thought"],
@@ -284,9 +409,11 @@ class UnittestAgent:
             {"callbacks": [cb]} if cb else {}
         ):
             text = ""
-            if (thought := responce.get("thought")) is not None:
+            if (thought_item := responce.get("thought")) is not None:
+                thought = thought_item if isinstance(thought_item, str) else str(thought_item)
                 text += f"{thought}\n"
-            if (code := responce.get("code")) is not None:
+            if (code_item := responce.get("code")) is not None:
+                code = code_item if isinstance(code_item, str) else str(code_item)
                 if inspection.tool_type == "k8s":
                     language = "python"
                     extension = ".py"
@@ -294,6 +421,49 @@ class UnittestAgent:
                     language = "javascript"
                     extension = ".js"
                 text += f"```{language} {fname_prefix}{extension}\n{code}\n```"
-            self.message_logger.stream(text)
-        self.message_logger.stream(text, final=True)
-        return {"thought": thought, "code": code}
+            self.message_logger.stream(text or "")
+        self.message_logger.stream(text or "", final=True)
+        # Empty code: escalate once then retry; else raise (same as harden).
+        if not isinstance(code, str) or not code.strip():
+            if self.escalate_llm is not None and not self._cascade_escalated:
+                cheap = self.cheap_llm or self.llm
+                self._cascade_escalated = True
+                self._active_llm = self.escalate_llm
+                self._record_cascade(
+                    {
+                        "ts": time.time(),
+                        "action": "escalate",
+                        "attempt": len(output_history) + 1,
+                        "from_model": llm_model_label(cheap),
+                        "to_model": llm_model_label(self.escalate_llm),
+                        "model": llm_model_label(self.escalate_llm),
+                        "escalated": True,
+                        "detail": "empty/null code from cheap model; escalate to expensive",
+                        "steady_state": steady_state_draft.get("name") if isinstance(steady_state_draft, dict) else None,
+                    },
+                    work_dir,
+                    agent_logger=agent_logger,
+                )
+                self.message_logger.write(
+                    f"Cascade escalate unittest_writing → "
+                    f"{llm_model_label(self.escalate_llm)} (empty code)"
+                )
+                return self.generate_unittest(
+                    steady_state_draft=steady_state_draft,
+                    inspection=inspection,
+                    threshold=threshold,
+                    predefined_steady_states=predefined_steady_states,
+                    fname_prefix=fname_prefix,
+                    mod_count=mod_count,
+                    output_history=output_history,
+                    error_history=error_history,
+                    agent_logger=agent_logger,
+                    retry_context=retry_context,
+                    work_dir=work_dir,
+                    llm=self._active_llm,
+                )
+            raise ValueError(
+                "unittest_writing produced empty code "
+                "(model returned null/empty code field)"
+            )
+        return {"thought": thought or "", "code": code}

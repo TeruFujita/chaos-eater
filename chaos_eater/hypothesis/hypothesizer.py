@@ -1,5 +1,5 @@
 import os
-from typing import Optional, Callable, Any, List
+from typing import Optional, Callable, Any, List, Dict
 
 from .steady_states.steady_state_definer import SteadyStateDefiner, SteadyStates
 from .steady_states.code_steady_states import (
@@ -49,7 +49,10 @@ class Hypothesizer:
         message_logger: MessageLogger,
         test_dir: str = "sandbox/unit_test",
         namespace: str = "chaos-eater",
-        max_mod_loop: int = 3
+        max_mod_loop: int = 3,
+        fault_refiner_cascade: Optional[Dict[str, LLM]] = None,
+        threshold_cascade: Optional[Dict[str, LLM]] = None,
+        unittest_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         self.llm = llm
         self.ce_tool = ce_tool
@@ -64,14 +67,20 @@ class Hypothesizer:
             message_logger=message_logger,
             test_dir=test_dir,
             namespace=namespace,
-            max_mod_loop=max_mod_loop
+            max_mod_loop=max_mod_loop,
+            threshold_cascade=threshold_cascade,
+            unittest_cascade=unittest_cascade,
         )
+        # Research: optional fault_refiner-only cascade {cheap, expensive}.
+        cascade = fault_refiner_cascade or {}
         self.fault_definer = FaultDefiner(
             llm=llm,
             ce_tool=ce_tool,
             message_logger=message_logger,
             test_dir=test_dir,
-            namespace=namespace
+            namespace=namespace,
+            refiner_llm=cascade.get("cheap"),
+            refiner_escalate_llm=cascade.get("expensive"),
         )
 
     def hypothesize(
