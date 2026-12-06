@@ -1,0 +1,24 @@
+---
+description: ChaosEater研究はObsidianハブを毎回参照し、ノート増減時にハブを更新する
+alwaysApply: true
+---
+
+# 研究ハブ（jikken / ChaosEater）
+
+このリポジトリの研究議論・`pipeline_v0` 作業では、方針の正を Obsidian ハブとする。
+
+**必読（毎回の研究タスク開始時）:**
+`C:\obsidian\プライベート\My-Life-Vault\40_Concepts\研究-ChaosEater\研究ハブ-ChaosEater配置.md`
+
+## 置き場
+- 考え方: `...\40_Concepts\研究-ChaosEater\`
+- 会話ダイジェスト: `...\40_Concepts\研究-ChaosEater\会話ダイジェスト\YYYY-MM-DD-短い題.md`
+- コード: この repo の `pipeline_v0/`（公式ツリーは原則いじらない）
+
+## メンテ（必須）
+1. 研究用の新しい概念 md を作る → `研究-ChaosEater/` 配下。ハブの読む順 or 状態を更新
+2. 会話を md に残す依頼があった／長い方針議論が決着した → ダイジェストを書き、ハブの「会話から抽出した抽象」に1行
+3. ハブには生ログを貼らない。抽象と次の一手だけ
+
+## 今の本線（ハブと同期）
+公平比較は公式大本に slot 差し込み（mimic並列は使わない）。all-LLM基準で1 slotだけcode（verify→inject→repair）。nginx only。11/29 時点で verify=5・inject=5・repair=5・all_llm(Mesh=1)=5 が揃った。結論は、切りやすい3枠だけでは総 token 削減は限定的で、重い本丸は hypothesis / experiment_replan 側。次は hypothesis 内 agent/retry の内部計測→迷いの型分類→中間層を1つ（計測前に router 本格実装はしない）。報告必須: Mesh=1 / etcd→SSD / Docker=HDD / smoke PASS / one-slot。実体 `/mnt/hdd_data/bp23059/chaos-eater`。
