@@ -1,0 +1,8 @@
+OUT=pipeline_v0/results/c0_sockshop_20261118_030046
+LOG=/mnt/hdd_data/bp23059/chaos-eater/logs/c0_sockshop_20261118_030046.log
+EXIT:0
+total 16
+drwxr-xr-x  2 bp23059 Domain Users 4096 Nov 18 03:00 .
+drwxr-xr-x 24 bp23059 Domain Users 4096 Nov 18 03:00 ..
+-rw-r--r--  1 bp23059 Domain Users  615 Nov 18 03:00 c0_request.json
+-rw-r--r--  1 bp23059 Domain Users  113 Nov 18 03:00 cluster_claim.json

@@ -87,6 +87,9 @@ class SteadyStateDefiner:
         max_mod_loop: int = 5,
         threshold_cascade: Optional[Dict[str, LLM]] = None,
         unittest_cascade: Optional[Dict[str, LLM]] = None,
+        draft_cascade: Optional[Dict[str, LLM]] = None,
+        inspection_cascade: Optional[Dict[str, LLM]] = None,
+        completion_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         self.llm = llm
         self.message_logger = message_logger
@@ -96,9 +99,17 @@ class SteadyStateDefiner:
         # Research cascades (optional): {cheap, expensive} for threshold / unittest only.
         th = threshold_cascade or {}
         ut = unittest_cascade or {}
+        dr = draft_cascade or {}
+        ins = inspection_cascade or {}
+        cc = completion_cascade or {}
         # agents
-        self.draft_agent      = SteadyStateDraftAgent(llm, message_logger)
-        self.inspection_agent = InspectionAgent(llm, message_logger, namespace)
+        self.draft_agent      = SteadyStateDraftAgent(
+            llm, message_logger, cheap_llm=dr.get("cheap"), escalate_llm=dr.get("expensive"),
+        )
+        self.inspection_agent = InspectionAgent(
+            llm, message_logger, namespace,
+            cheap_llm=ins.get("cheap"), escalate_llm=ins.get("expensive"),
+        )
         self.threshold_agent  = ThresholdAgent(
             llm,
             message_logger,
@@ -111,7 +122,9 @@ class SteadyStateDefiner:
             cheap_llm=ut.get("cheap"),
             escalate_llm=ut.get("expensive"),
         )
-        self.completion_check_agent = SteadyStateCompletionCheckAgent(llm, message_logger)
+        self.completion_check_agent = SteadyStateCompletionCheckAgent(
+            llm, message_logger, cheap_llm=cc.get("cheap"), escalate_llm=cc.get("expensive"),
+        )
 
     def define_steady_states(
         self,
@@ -169,8 +182,8 @@ class SteadyStateDefiner:
             # Add steps to the runner
             iteration_runner.add_step(AgentStep(
                 name=f"draft_agent_{ss_idx}",
-                run_fn=lambda retry_context=None, input_data=input_data, steady_states=steady_states, prev_check_thought=prev_check_thought, agent_logger=agent_logger: self._run_draft(
-                    input_data, steady_states, prev_check_thought, agent_logger, retry_context
+                run_fn=lambda retry_context=None, input_data=input_data, steady_states=steady_states, prev_check_thought=prev_check_thought, agent_logger=agent_logger, work_dir=work_dir: self._run_draft(
+                    input_data, steady_states, prev_check_thought, agent_logger, retry_context, work_dir
                 ),
                 output_key="draft",
             ))
@@ -247,8 +260,8 @@ class SteadyStateDefiner:
 
             check_runner.add_step(AgentStep(
                 name=f"completion_check_agent_{ss_idx}",
-                run_fn=lambda retry_context=None, input_data=input_data, steady_states=steady_states, agent_logger=agent_logger: self._run_completion_check(
-                    input_data, steady_states, agent_logger, retry_context
+                run_fn=lambda retry_context=None, input_data=input_data, steady_states=steady_states, agent_logger=agent_logger, work_dir=work_dir: self._run_completion_check(
+                    input_data, steady_states, agent_logger, retry_context, work_dir
                 ),
                 output_key="check",
             ))
@@ -270,7 +283,8 @@ class SteadyStateDefiner:
         predefined_steady_states: SteadyStates,
         prev_check_thought: str,
         agent_logger: Optional[AgentLogger],
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> Dict[str, str]:
         """Run draft agent to propose a steady state."""
         return self.draft_agent.draft_steady_state(
@@ -278,7 +292,8 @@ class SteadyStateDefiner:
             predefined_steady_states=predefined_steady_states,
             prev_check_thought=prev_check_thought,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )
 
     def _run_inspection(
@@ -363,14 +378,16 @@ class SteadyStateDefiner:
         input_data: ProcessedData,
         predefined_steady_states: SteadyStates,
         agent_logger: Optional[AgentLogger],
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run completion check agent."""
         return self.completion_check_agent.check_steady_state_completion(
             input_data=input_data,
             predefined_steady_states=predefined_steady_states,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )
 
     def _parse_agent_name(self, agent_name: str) -> tuple:

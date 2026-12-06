@@ -1,0 +1,44 @@
+{
+  "verdict": "PASS",
+  "ts_utc": "2026-11-18T03:00:32Z",
+  "host": "aw2022",
+  "checks": [
+    {
+      "name": "E0_disk_root",
+      "ok": true,
+      "detail": "free_pct=2.5 threshold_min=10.0 (used_gib=434.1 free_gib=11.8) | warn_only_shared_root",
+      "severity": "warn"
+    },
+    {
+      "name": "E1_api_mem",
+      "ok": true,
+      "detail": "used_gib=0.21 raw=215.6MiB / 125.7GiB",
+      "severity": "ok"
+    },
+    {
+      "name": "E2_kind_ready",
+      "ok": true,
+      "detail": "nodes=1 ready=True",
+      "severity": "ok"
+    },
+    {
+      "name": "E3_chaos_mesh",
+      "ok": true,
+      "detail": "running=6/6",
+      "severity": "ok"
+    },
+    {
+      "name": "E4_nginx_podkill",
+      "ok": true,
+      "detail": "pod removed after PodChaos",
+      "severity": "ok"
+    }
+  ],
+  "thresholds": {
+    "DISK_FREE_PCT_MIN": 10.0,
+    "API_MEM_WARN_GIB": 32.0,
+    "API_MEM_FAIL_GIB": 96.0
+  },
+  "note": "Code-judged smoke. E0 may warn on shared /; E4 proves inject path."
+}
+artifacts: /home/bp23059/chaos-eater/pipeline_v0/results/foundation_smoke_20261118_030011

@@ -1,5 +1,5 @@
 import os
-from typing import Optional, Callable, Any
+from typing import Dict, Optional, Callable, Any
 
 from .llm_agents.analysis_agent import AnalysisAgent
 from ..preprocessing.preprocessor import ProcessedData
@@ -20,7 +20,8 @@ class Analyzer:
         self,
         llm: LLM,
         message_logger: MessageLogger,
-        namespace: str = "chaos-eater"
+        namespace: str = "chaos-eater",
+        analysis_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         # llm
         self.llm = llm
@@ -28,8 +29,14 @@ class Analyzer:
         self.message_logger = message_logger
         # general
         self.namespace = namespace
-        # analysis
-        self.analysis_agent = AnalysisAgent(llm, message_logger)
+        # analysis (+ optional research cascade)
+        cascade = analysis_cascade or {}
+        self.analysis_agent = AnalysisAgent(
+            llm,
+            message_logger,
+            cheap_llm=cascade.get("cheap"),
+            escalate_llm=cascade.get("expensive"),
+        )
 
     def analyze(
         self,
@@ -64,7 +71,8 @@ class Analyzer:
             name=f"analysis_{mod_count}",
             run_fn=lambda retry_context=None: self._run_analysis(
                 input_data, hypothesis, experiment,
-                reconfig_history, experiment_result, agent_logger, retry_context
+                reconfig_history, experiment_result, agent_logger, retry_context,
+                work_dir=analysis_dir,
             ),
             output_key="report",
         ))
@@ -84,7 +92,8 @@ class Analyzer:
         reconfig_history,
         experiment_result: ChaosExperimentResult,
         agent_logger: Optional[AgentLogger],
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> str:
         """Run analysis agent."""
         return self.analysis_agent.analyze(
@@ -94,5 +103,6 @@ class Analyzer:
             reconfig_history=reconfig_history,
             experiment_result=experiment_result,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )

@@ -1,6 +1,9 @@
+import json
 import os
 import subprocess
-from typing import List, Optional, Literal, Tuple
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Literal, Tuple
 
 from ...analysis.analyzer import Analysis
 from ...experiment.experimenter import ChaosExperiment, ChaosExperimentResult
@@ -8,7 +11,7 @@ from ...hypothesis.hypothesizer import Hypothesis
 from ...preprocessing.preprocessor import ProcessedData
 from ...utils.constants import SKAFFOLD_YAML_TEMPLATE_PATH
 from ...utils.wrappers import LLM, LLMBaseModel, LLMField, BaseModel
-from ...utils.llms import build_json_agent, AgentLogger
+from ...utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ...utils.functions import (
     dict_to_str,
     file_list_to_str,
@@ -32,6 +35,7 @@ Alwasy keep the following fules:
 - NEVER change the original intention (its description) of the original version of the system.
 - NEVER do the same reconfiguration as in the hisotry.
 - Start with simple reconfiguration, and if the hypothesis is still not satisfied, gradually try more complex reconfigurations.
+- If failures show Pod deleted / not found (e.g. PodChaos pod-kill), changing restartPolicy alone is NOT enough. Convert bare Pods to a Deployment (or similar controller) with replicas so Pods are recreated after deletion.
 - {format_instructions}
 """
 
@@ -141,17 +145,103 @@ class ReconfigurationAgent:
     def __init__(
         self,
         llm: LLM,
-        message_logger: MessageLogger
+        message_logger: MessageLogger,
+        escalate_llm: Optional[LLM] = None,
+        cheap_llm: Optional[LLM] = None,
     ) -> None:
-        # llm
+        # Cascade: cheap first → escalate when fix is restartPolicy-only
+        # under a still-deletable bare Pod (no Deployment/replicas).
         self.llm = llm
-        # message logger
+        self.cheap_llm = cheap_llm
+        self.escalate_llm = escalate_llm
         self.message_logger = message_logger
+        self.cascade_events: List[Dict[str, Any]] = []
+        self._cascade_escalated = False
+        self._active_llm: Optional[LLM] = None
         # Store base messages for retry support
         self.base_messages: List[Tuple[str, str]] = [
             ("system", SYS_RECONFIGURE_K8S_YAML),
             ("human", USER_RECONFIGURE_K8S_YAML1)
         ]
+
+    @staticmethod
+    def _reconfig_ok(response: Any) -> Tuple[bool, str]:
+        if not isinstance(response, dict):
+            return False, f"response not dict (type={type(response).__name__})"
+        mods = response.get("modified_k8s_yamls")
+        if not isinstance(mods, list) or len(mods) == 0:
+            return False, "empty modified_k8s_yamls"
+        blob = json.dumps(response, ensure_ascii=False).lower()
+        has_controller = any(
+            k in blob
+            for k in (
+                "kind: deployment",
+                "kind:deployment",
+                "replicas:",
+                "replicaset",
+            )
+        )
+        mentions_restart = (
+            "restartpolicy" in blob
+            or "restart policy" in blob
+            or ("always" in blob and "never" in blob)
+        )
+        if mentions_restart and not has_controller:
+            return False, "restartPolicy-only change without Deployment/replicas"
+        return True, "reconfig ok"
+
+    def _record_cascade(
+        self,
+        event: Dict[str, Any],
+        work_dir: Optional[str],
+        agent_logger: Optional[AgentLogger] = None,
+    ) -> None:
+        event.setdefault("agent", "improvement")
+        event.setdefault("phase", "improvement")
+        event.setdefault("criterion", "reconfig_not_restartpolicy_only")
+        if "reason" not in event:
+            action = event.get("action")
+            if action == "cheap_ok":
+                event["reason"] = "cheap reconfig accepted; no escalate"
+            elif action == "expensive_ok":
+                event["reason"] = "reconfig accepted after escalate to expensive"
+            elif action == "escalate":
+                event["reason"] = "cheap reconfig shallow (restartPolicy-only); escalate"
+            else:
+                event["reason"] = str(action)
+        self.cascade_events.append(event)
+        try:
+            if not work_dir:
+                return
+            cycle_dir = Path(work_dir).resolve()
+            if cycle_dir.name == "improvement":
+                cycle_dir = cycle_dir.parent
+            path = cycle_dir / "cascade_events.jsonl"
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            cheap = self.cheap_llm or self.llm
+            summary = {
+                "agent": "improvement",
+                "enabled": self.escalate_llm is not None,
+                "cheap_model": llm_model_label(cheap),
+                "expensive_model": llm_model_label(self.escalate_llm) if self.escalate_llm else None,
+                "criterion": "reconfig_not_restartpolicy_only",
+                "events": list(self.cascade_events),
+                "escalate_count": sum(1 for e in self.cascade_events if e.get("action") == "escalate"),
+                "cheap_ok_count": sum(1 for e in self.cascade_events if e.get("action") == "cheap_ok"),
+                "expensive_ok_count": sum(
+                    1 for e in self.cascade_events if e.get("action") == "expensive_ok"
+                ),
+            }
+            (cycle_dir / "cascade_summary_improvement.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if agent_logger is not None:
+                agent_logger.add_cascade_judgment("improvement", event)
+        except Exception:
+            pass
+
 
     def _escape_braces(self, text: str) -> str:
         """Escape curly braces for LangChain template."""
@@ -206,7 +296,8 @@ class ReconfigurationAgent:
             analysis_history=analysis_history,
             reconfig_history=reconfig_history,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )
 
         #--------------------------------
@@ -355,6 +446,115 @@ class ReconfigurationAgent:
 
         return mod_k8s_yamls
     
+    def _build_reconfig_chat_messages(
+        self,
+        *,
+        k8s_yamls_history: List[List[File]],
+        result_history: List[ChaosExperimentResult],
+        analysis_history: List[Analysis],
+        reconfig_history: List[ReconfigurationResult],
+        retry_context: Optional[dict] = None,
+    ) -> List[Tuple[str, str]]:
+        chat_messages = self._build_base_messages_with_retry(retry_context)
+        for i in range(len(analysis_history) - 1):
+            if i > 0:
+                chat_messages.append(
+                    (
+                        "human",
+                        SYS_REPORT_RESULTS.replace(
+                            "{mod_experiment_result}",
+                            remove_curly_braces(result_history[i].to_str()),
+                        )
+                        .replace("{mod_version}", str(i + 1))
+                        .replace("{mod_k8s_yamls}", file_list_to_str(k8s_yamls_history[i])),
+                    )
+                )
+            chat_messages.append(
+                ("ai", AI_ANALYZE_RESULT.replace("{analysis_report}", analysis_history[i].report))
+            )
+            chat_messages.append(("human", USER_RECONFIGURE_K8S_YAML2))
+            chat_messages.append(
+                (
+                    "ai",
+                    AI_RECONFIGURE_K8S_YAML.replace(
+                        "{output}", dict_to_str(reconfig_history[i].mod_k8s_yamls)
+                    ),
+                )
+            )
+        if len(result_history) > 1:
+            chat_messages.append(
+                (
+                    "human",
+                    SYS_REPORT_RESULTS.replace(
+                        "{mod_experiment_result}",
+                        remove_curly_braces(result_history[-1].to_str()),
+                    )
+                    .replace("{mod_version}", str(len(result_history)))
+                    .replace("{mod_k8s_yamls}", file_list_to_str(k8s_yamls_history[-1])),
+                )
+            )
+        chat_messages.append(
+            (
+                "ai",
+                remove_curly_braces(
+                    AI_ANALYZE_RESULT.replace("{analysis_report}", analysis_history[-1].report)
+                ),
+            )
+        )
+        chat_messages.append(("human", USER_RECONFIGURE_K8S_YAML2))
+        return chat_messages
+
+    def _stream_reconfig_once(
+        self,
+        *,
+        llm: LLM,
+        chat_messages: List[Tuple[str, str]],
+        input_data: ProcessedData,
+        hypothesis: Hypothesis,
+        experiment: ChaosExperiment,
+        result_history0: ChaosExperimentResult,
+        agent_logger: Optional[AgentLogger],
+        agent_name: str,
+    ) -> dict:
+        cb = agent_logger and agent_logger.get_callback(
+            phase="improvement",
+            agent_name=agent_name,
+            llm=llm,
+        )
+        agent = build_json_agent(
+            llm=llm,
+            chat_messages=chat_messages,
+            pydantic_object=ModK8sYAMLs,
+            is_async=False,
+        )
+        self.message_logger.write("#### Reconfiguration")
+        response: dict = {}
+        text = ""
+        for response in agent.stream(
+            {
+                "system_overview": input_data.to_k8s_overview_str(),
+                "hypothesis_overview": hypothesis.to_str(),
+                "experiment_plan_summary": experiment.plan["summary"],
+                "experiment_result": result_history0.to_str(),
+            },
+            {"callbacks": [cb]} if cb else {},
+        ):
+            text = ""
+            if (thought := response.get("thought")) is not None:
+                text += f"{thought}\n"
+            if (modified_k8s_yamls := response.get("modified_k8s_yamls")) is not None:
+                for mod_k8s_yaml in modified_k8s_yamls:
+                    if (mod_type := mod_k8s_yaml.get("mod_type")) is not None:
+                        text += f"Modification_type: `{mod_type}`\n"
+                    if (explanation := mod_k8s_yaml.get("explanation")) is not None:
+                        text += f"{explanation}\n"
+                    if (fname := mod_k8s_yaml.get("fname")) is not None:
+                        if (code := mod_k8s_yaml.get("code")) is not None:
+                            text += f"```yaml {fname}\n{code}\n```"
+            self.message_logger.stream(text)
+        self.message_logger.stream(text, final=True)
+        return response
+
     def generate_reconfig_yamls(
         self,
         input_data: ProcessedData,
@@ -365,74 +565,99 @@ class ReconfigurationAgent:
         analysis_history: List[Analysis],
         reconfig_history: List[ReconfigurationResult],
         agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> dict:
-        #----------------
-        # initialization
-        #----------------
-        cb = agent_logger and agent_logger.get_callback(
-            phase="improvement",
-            agent_name=f"improvement_{len(reconfig_history)}"
-        )
+        cheap = self.cheap_llm or self.llm
+        active = cheap if self.escalate_llm is not None else self.llm
+        escalated = self._cascade_escalated
+        if escalated and self.escalate_llm is not None:
+            active = self.escalate_llm
 
-        #----------------------
-        # prompt configuration
-        #----------------------
-        result_history0 = result_history[0]
-        # Start with base messages (includes external retry context if present)
-        chat_messages = self._build_base_messages_with_retry(retry_context)
-        for i in range(len(analysis_history)-1):
-            if i > 0:
-                chat_messages.append(
-                    (
-                        "human",
-                        SYS_REPORT_RESULTS.replace("{mod_experiment_result}", remove_curly_braces(result_history[i].to_str())).replace("{mod_version}", str(i+1)).replace("{mod_k8s_yamls}", file_list_to_str(k8s_yamls_history[i]))
-                    )
-                )
-            chat_messages.append(("ai", AI_ANALYZE_RESULT.replace("{analysis_report}", analysis_history[i].report)))
-            chat_messages.append(("human", USER_RECONFIGURE_K8S_YAML2))
-            chat_messages.append(("ai", AI_RECONFIGURE_K8S_YAML.replace("{output}", dict_to_str(reconfig_history[i].mod_k8s_yamls))))
-        if len(result_history) > 1:
-            chat_messages.append(
-                (
-                    "human", 
-                    SYS_REPORT_RESULTS.replace("{mod_experiment_result}", remove_curly_braces(result_history[-1].to_str())).replace("{mod_version}", str(len(result_history))).replace("{mod_k8s_yamls}", file_list_to_str(k8s_yamls_history[-1]))
-                )
+        if self.escalate_llm is not None and not escalated:
+            self.message_logger.write(
+                f"Research cascade on improvement: "
+                f"cheap={llm_model_label(cheap)} → "
+                f"expensive={llm_model_label(self.escalate_llm)} "
+                f"on restartPolicy-only / no Deployment reconfig"
             )
-        chat_messages.append(("ai", remove_curly_braces(AI_ANALYZE_RESULT.replace("{analysis_report}", analysis_history[-1].report))))
-        chat_messages.append(("human", USER_RECONFIGURE_K8S_YAML2))
-        agent = build_json_agent(
-            llm=self.llm,
-            chat_messages=chat_messages,
-            pydantic_object=ModK8sYAMLs,
-            is_async=False
-        )
 
-        #--------
-        # output
-        #--------
-        self.message_logger.write("#### Reconfiguration") 
-        for response in agent.stream({
-            "system_overview": input_data.to_k8s_overview_str(),
-            "hypothesis_overview": hypothesis.to_str(),
-            "experiment_plan_summary": experiment.plan["summary"],
-            "experiment_result": result_history0.to_str()},
-            {"callbacks": [cb]} if cb else {}
-        ):
-            text = ""
-            if (thought := response.get("thought")) is not None:
-                text += f"{thought}\n"
-            if (modified_k8s_yamls := response.get("modified_k8s_yamls")) is not None:
-                for i, mod_k8s_yaml in enumerate(modified_k8s_yamls):
-                    if (mod_type := mod_k8s_yaml.get("mod_type")) is not None:
-                        text += f"Modification_type: `{mod_type}`\n"
-                    if (explanation := mod_k8s_yaml.get("explanation")) is not None:
-                        text += f"{explanation}\n"
-                    if (fname := mod_k8s_yaml.get("fname")) is not None:
-                        if (code := mod_k8s_yaml.get("code")) is not None:
-                            text += f"```yaml {fname}\n{code}\n```"
-            self.message_logger.stream(text)
-        self.message_logger.stream(text, final=True)
+        chat_messages = self._build_reconfig_chat_messages(
+            k8s_yamls_history=k8s_yamls_history,
+            result_history=result_history,
+            analysis_history=analysis_history,
+            reconfig_history=reconfig_history,
+            retry_context=retry_context,
+        )
+        result_history0 = result_history[0]
+        agent_name = f"improvement_{len(reconfig_history)}"
+        response = self._stream_reconfig_once(
+            llm=active,
+            chat_messages=chat_messages,
+            input_data=input_data,
+            hypothesis=hypothesis,
+            experiment=experiment,
+            result_history0=result_history0,
+            agent_logger=agent_logger,
+            agent_name=agent_name,
+        )
+        ok, detail = self._reconfig_ok(response)
+
+        if self.escalate_llm is not None and not ok and not escalated:
+            escalated = True
+            self._cascade_escalated = True
+            self._record_cascade(
+                {
+                    "ts": time.time(),
+                    "action": "escalate",
+                    "attempt": 1,
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm),
+                    "model": llm_model_label(self.escalate_llm),
+                    "escalated": True,
+                    "reconfig_ok": False,
+                    "detail": detail,
+                    "mod_count": len(reconfig_history),
+                },
+                work_dir,
+                agent_logger=agent_logger,
+            )
+            self.message_logger.write(
+                f"Cascade escalate improvement → "
+                f"{llm_model_label(self.escalate_llm)} ({detail})"
+            )
+            active = self.escalate_llm
+            response = self._stream_reconfig_once(
+                llm=active,
+                chat_messages=chat_messages,
+                input_data=input_data,
+                hypothesis=hypothesis,
+                experiment=experiment,
+                result_history0=result_history0,
+                agent_logger=agent_logger,
+                agent_name=f"{agent_name}_expensive",
+            )
+            ok, detail = self._reconfig_ok(response)
+
+        if self.escalate_llm is not None:
+            self._record_cascade(
+                {
+                    "ts": time.time(),
+                    "action": "cheap_ok" if not escalated else ("expensive_ok" if ok else "expensive_fail"),
+                    "attempt": 2 if escalated else 1,
+                    "model": llm_model_label(active),
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm) if escalated else None,
+                    "escalated": escalated,
+                    "reconfig_ok": ok,
+                    "detail": detail,
+                    "mod_count": len(reconfig_history),
+                },
+                work_dir,
+                agent_logger=agent_logger,
+            )
+
+        self._active_llm = active
         return response
     
     def debug_reconfig_yamls(
@@ -451,9 +676,15 @@ class ReconfigurationAgent:
         #----------------
         # initialization
         #----------------
+        llm = self._active_llm or (
+            self.escalate_llm
+            if self._cascade_escalated and self.escalate_llm is not None
+            else self.llm
+        )
         cb = agent_logger and agent_logger.get_callback(
             phase="improvement",
-            agent_name=f"improvement_{len(reconfig_history)}_{len(output_history)}"
+            agent_name=f"improvement_{len(reconfig_history)}_{len(output_history)}",
+            llm=llm,
         )
 
         #----------------------
@@ -513,7 +744,7 @@ class ReconfigurationAgent:
         # agent definition
         #------------------
         agent = build_json_agent(
-            llm=self.llm,
+            llm=llm,
             chat_messages=chat_messages,
             pydantic_object=ModK8sYAMLs,
             is_async=False

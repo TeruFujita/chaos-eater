@@ -1,10 +1,11 @@
-from typing import List, Dict, Literal, Optional, Tuple
+from typing import Any, List, Dict, Literal, Optional, Tuple
 
 from ...steady_states.steady_state_definer import SteadyStates
 from ....ce_tools.ce_tool_base import CEToolBase
 from ....utils.wrappers import LLM, LLMBaseModel, LLMField
-from ....utils.llms import build_json_agent, AgentLogger
+from ....utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ....utils.functions import MessageLogger
+from ...cascade_util import nonempty_str, record_hypothesis_cascade
 
 
 SYS_ASSUME_FAULT_SCENARIOS = """\
@@ -48,11 +49,16 @@ class FaultScenarioAgent:
         self,
         llm: LLM,
         ce_tool: CEToolBase,
-        output_emitter: MessageLogger
+        output_emitter: MessageLogger,
+        escalate_llm: Optional[LLM] = None,
+        cheap_llm: Optional[LLM] = None,
     ) -> None:
         self.llm = llm
+        self.cheap_llm = cheap_llm
+        self.escalate_llm = escalate_llm
         self.ce_tool = ce_tool
         self.output_emitter = output_emitter
+        self.cascade_events: List[Dict[str, Any]] = []
         # Store base messages instead of building agent (for retry support)
         self.base_messages: List[Tuple[str, str]] = [
             ("system", SYS_ASSUME_FAULT_SCENARIOS),
@@ -80,30 +86,42 @@ class FaultScenarioAgent:
 
         return messages
 
-    def assume_scenario(
+    @staticmethod
+    def _scenario_ok(result: Any) -> Tuple[bool, str]:
+        if not isinstance(result, dict):
+            return False, "fault scenario is not an object"
+        if not nonempty_str(result.get("event")):
+            return False, "empty event"
+        if not nonempty_str(result.get("thought")):
+            return False, "empty thought"
+        faults = result.get("faults")
+        if not isinstance(faults, list) or len(faults) == 0:
+            return False, "empty fault sequence"
+        return True, "fault scenario usable"
+
+    def _stream_scenario(
         self,
+        llm: LLM,
         user_input: str,
         ce_instructions: str,
         steady_states: SteadyStates,
-        agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
-    ) -> Dict[str, str]:
+        agent_logger: Optional[AgentLogger],
+        retry_context: Optional[dict],
+    ) -> dict:
         cb = agent_logger and agent_logger.get_callback(
             phase="hypothesis",
-            agent_name="fault_scenario_assumption"
+            agent_name="fault_scenario_assumption",
+            llm=llm,
         )
-
-        # Build messages (with retry history if present)
         messages = self._build_messages(retry_context)
-
-        # Build agent dynamically
         agent = build_json_agent(
-            llm=self.llm,
+            llm=llm,
             chat_messages=messages,
             pydantic_object=FaultScenario,
-            is_async=False
+            is_async=False,
         )
-
+        response: dict = {}
+        text = ""
         for response in agent.stream({
             "user_input": user_input,
             "ce_instructions": ce_instructions,
@@ -117,11 +135,73 @@ class FaultScenarioAgent:
                 text += f"#### 🎬 Scenario: {event}\n"
             if (description := response.get("thought")) is not None:
                 text += f"{description}\n"
-            if (faults := response.get("faults"))is not None:
+            if (faults := response.get("faults")) is not None:
                 text += f"#### 🐞 Fault-injection sequence\n"
                 text += f"{self.convert_fault_list_to_str(faults)}"
             self.output_emitter.stream(text)
         self.output_emitter.stream(text, final=True)
+        return response
+
+    def assume_scenario(
+        self,
+        user_input: str,
+        ce_instructions: str,
+        steady_states: SteadyStates,
+        agent_logger: Optional[AgentLogger] = None,
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
+    ) -> Dict[str, str]:
+        cheap = self.cheap_llm or self.llm
+        active = cheap if self.escalate_llm is not None else self.llm
+        response = self._stream_scenario(
+            active, user_input, ce_instructions, steady_states, agent_logger, retry_context,
+        )
+        ok, detail = self._scenario_ok(response)
+        escalated = False
+        if self.escalate_llm is not None and not ok:
+            escalated = True
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "escalate",
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm),
+                    "model": llm_model_label(self.escalate_llm),
+                    "escalated": True,
+                    "detail": detail,
+                },
+                agent="fault_scenario_assumption",
+                criterion="nonempty_fault_scenario",
+                work_dir=work_dir,
+                summary_name="cascade_summary_fault_scenario.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
+            active = self.escalate_llm
+            response = self._stream_scenario(
+                active, user_input, ce_instructions, steady_states, agent_logger, retry_context,
+            )
+            ok, detail = self._scenario_ok(response)
+        if self.escalate_llm is not None:
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "cheap_ok" if not escalated else ("expensive_ok" if ok else "expensive_fail"),
+                    "model": llm_model_label(active),
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm) if escalated else None,
+                    "escalated": escalated,
+                    "detail": detail,
+                },
+                agent="fault_scenario_assumption",
+                criterion="nonempty_fault_scenario",
+                work_dir=work_dir,
+                summary_name="cascade_summary_fault_scenario.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
         return response
     
     def convert_fault_list_to_str(self, faults: List[List[Fault]]) -> str:

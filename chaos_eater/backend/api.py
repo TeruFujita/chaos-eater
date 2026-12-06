@@ -94,11 +94,42 @@ class ChaosEaterJobRequest(BaseModel):
             '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
         ),
     )
+    # Research: whole hypothesis phase, mini → 4o. Fills any hypothesis
+    # cascade slot that is not set on its own.
+    cascade_hypothesis: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Cascade every hypothesis agent from cheap_model to expensive_model. "
+            "Per-agent fields override this when set. "
+            "Draft, inspection, completion check, and fault scenario escalate on empty output. "
+            "Threshold, unittest, and fault_refiner keep their existing criteria."
+        ),
+    )
     # Research cascade: unittest_writing (hypothesis steady state).
     cascade_unittest: Optional[Dict[str, str]] = Field(
         default=None,
         description=(
             "Agent-level cascade for unittest_writing. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
+        ),
+    )
+    # Research cascade: analysis (post-experiment report).
+    cascade_analysis: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for analysis. "
+            "Escalate when pod-gone failure but report lacks Deployment guidance. "
+            'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
+            '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
+        ),
+    )
+    # Research cascade: improvement / reconfiguration.
+    cascade_improvement: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Agent-level cascade for improvement (reconfiguration). "
+            "Escalate on restartPolicy-only change without Deployment/replicas. "
             'Example: {"cheap_model":"openai/gpt-4o-mini-2024-07-18",'
             '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
         ),
@@ -1143,8 +1174,17 @@ async def run_chaos_eater_cycle(
             logger.info("%s enabled: cheap=%s expensive=%s", label, cheap_name, expensive_name)
             return {"cheap": cheap_llm, "expensive": expensive_llm}
 
-        threshold_cascade = _load_agent_cascade(request.cascade_threshold, "cascade_threshold")
-        unittest_cascade = _load_agent_cascade(request.cascade_unittest, "cascade_unittest")
+        hypothesis_cascade = _load_agent_cascade(request.cascade_hypothesis, "cascade_hypothesis")
+        threshold_cascade = _load_agent_cascade(request.cascade_threshold, "cascade_threshold") or hypothesis_cascade
+        unittest_cascade = _load_agent_cascade(request.cascade_unittest, "cascade_unittest") or hypothesis_cascade
+        draft_cascade = hypothesis_cascade
+        inspection_cascade = hypothesis_cascade
+        completion_cascade = hypothesis_cascade
+        fault_scenario_cascade = hypothesis_cascade
+        if fault_refiner_cascade is None:
+            fault_refiner_cascade = hypothesis_cascade
+        analysis_cascade = _load_agent_cascade(request.cascade_analysis, "cascade_analysis")
+        improvement_cascade = _load_agent_cascade(request.cascade_improvement, "cascade_improvement")
 
         # Instance
         chaos_eater = ChaosEater(
@@ -1158,6 +1198,12 @@ async def run_chaos_eater_cycle(
             scope_adjustment_cascade=scope_adjustment_cascade,
             threshold_cascade=threshold_cascade,
             unittest_cascade=unittest_cascade,
+            draft_cascade=draft_cascade,
+            inspection_cascade=inspection_cascade,
+            completion_cascade=completion_cascade,
+            fault_scenario_cascade=fault_scenario_cascade,
+            analysis_cascade=analysis_cascade,
+            improvement_cascade=improvement_cascade,
         )
         job_manager.chaos_eaters[job_id] = chaos_eater
 

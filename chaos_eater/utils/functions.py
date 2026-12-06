@@ -247,6 +247,13 @@ def sum_time(time1: str, time2: str) -> str:
     return add_timeunit(res_v)
 
 def parse_time(time_str: str) -> int:
+    # Accept int/float and bare numeric strings (e.g. "60") as seconds.
+    # Unit-suffixed forms (e.g. "5s", "1m", "1h30m") keep working as before.
+    if isinstance(time_str, (int, float)):
+        return int(time_str)
+    time_str = str(time_str).strip()
+    if time_str.isdigit() or (time_str.startswith("-") and time_str[1:].isdigit()):
+        return int(time_str)
     pattern = r'(\d+)([smh])'
     matches = re.findall(pattern, time_str)
     total_seconds = 0

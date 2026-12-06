@@ -21,6 +21,7 @@ class FaultDefiner:
         namespace: str = "chaos-eater",
         refiner_llm: Optional[LLM] = None,
         refiner_escalate_llm: Optional[LLM] = None,
+        scenario_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         self.llm = llm
         self.ce_tool = ce_tool
@@ -28,7 +29,11 @@ class FaultDefiner:
         self.test_dir = test_dir
         self.namespace = namespace
         # agents
-        self.fault_scenario_agent = FaultScenarioAgent(llm, ce_tool, message_logger)
+        sc = scenario_cascade or {}
+        self.fault_scenario_agent = FaultScenarioAgent(
+            llm, ce_tool, message_logger,
+            cheap_llm=sc.get("cheap"), escalate_llm=sc.get("expensive"),
+        )
         # Research cascade: refiner_llm=cheap, refiner_escalate_llm=expensive.
         # When unset, refiner uses the same llm as the rest of fault definition.
         self.refiner = FaultRefiner(
@@ -79,7 +84,7 @@ class FaultDefiner:
         runner.add_step(AgentStep(
             name="fault_scenario_agent",
             run_fn=lambda retry_context=None: self._run_fault_scenario(
-                data, steady_states, agent_logger, retry_context
+                data, steady_states, agent_logger, retry_context, work_dir
             ),
             output_key="fault_scenario",
         ))
@@ -104,7 +109,8 @@ class FaultDefiner:
         data: ProcessedData,
         steady_states: SteadyStates,
         agent_logger: Optional[AgentLogger],
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
     ) -> dict:
         """Run fault scenario agent."""
         fault_scenario = self.fault_scenario_agent.assume_scenario(
@@ -112,7 +118,8 @@ class FaultDefiner:
             ce_instructions=data.ce_instructions,
             steady_states=steady_states,
             agent_logger=agent_logger,
-            retry_context=retry_context
+            retry_context=retry_context,
+            work_dir=work_dir,
         )
         return fault_scenario
 

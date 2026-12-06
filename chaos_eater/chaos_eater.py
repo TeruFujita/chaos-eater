@@ -51,6 +51,12 @@ class ChaosEater:
         scope_adjustment_cascade: Optional[Dict[str, LLM]] = None,
         threshold_cascade: Optional[Dict[str, LLM]] = None,
         unittest_cascade: Optional[Dict[str, LLM]] = None,
+        draft_cascade: Optional[Dict[str, LLM]] = None,
+        inspection_cascade: Optional[Dict[str, LLM]] = None,
+        completion_cascade: Optional[Dict[str, LLM]] = None,
+        fault_scenario_cascade: Optional[Dict[str, LLM]] = None,
+        analysis_cascade: Optional[Dict[str, LLM]] = None,
+        improvement_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         # working directories
         self.root_dir = work_dir
@@ -64,6 +70,12 @@ class ChaosEater:
         self.scope_adjustment_cascade = dict(scope_adjustment_cascade or {})
         self.threshold_cascade = dict(threshold_cascade or {})
         self.unittest_cascade = dict(unittest_cascade or {})
+        self.draft_cascade = dict(draft_cascade or {})
+        self.inspection_cascade = dict(inspection_cascade or {})
+        self.completion_cascade = dict(completion_cascade or {})
+        self.fault_scenario_cascade = dict(fault_scenario_cascade or {})
+        self.analysis_cascade = dict(analysis_cascade or {})
+        self.improvement_cascade = dict(improvement_cascade or {})
 
         def _llm_for(*phases: str) -> LLM:
             for phase in phases:
@@ -84,6 +96,10 @@ class ChaosEater:
             fault_refiner_cascade=self.fault_refiner_cascade or None,
             threshold_cascade=self.threshold_cascade or None,
             unittest_cascade=self.unittest_cascade or None,
+            draft_cascade=self.draft_cascade or None,
+            inspection_cascade=self.inspection_cascade or None,
+            completion_cascade=self.completion_cascade or None,
+            fault_scenario_cascade=self.fault_scenario_cascade or None,
         )
         self.experimenter  = Experimenter(
             _llm_for("experiment", "experiment_plan", "experiment_replan"),
@@ -92,8 +108,18 @@ class ChaosEater:
             namespace=namespace,
             scope_adjustment_cascade=self.scope_adjustment_cascade or None,
         )
-        self.analyzer      = Analyzer(_llm_for("analysis"), self.message_logger, namespace)
-        self.improver      = Improver(_llm_for("improvement"), ce_tool, self.message_logger)
+        self.analyzer      = Analyzer(
+            _llm_for("analysis"),
+            self.message_logger,
+            namespace,
+            analysis_cascade=self.analysis_cascade or None,
+        )
+        self.improver      = Improver(
+            _llm_for("improvement"),
+            ce_tool,
+            self.message_logger,
+            improvement_cascade=self.improvement_cascade or None,
+        )
         self.postprocessor = PostProcessor(_llm_for("postprocess"), self.message_logger)
 
     def run_ce_cycle(
@@ -224,6 +250,14 @@ class ChaosEater:
                 "expensive_model": llm_model_label(self.threshold_cascade["expensive"]),
                 "rule": "cheap first; escalate to expensive on non-empty-str threshold fail",
             }
+        def _pair(slot):
+            if not slot:
+                return None
+            return {
+                "cheap_model": llm_model_label(slot["cheap"]),
+                "expensive_model": llm_model_label(slot["expensive"]),
+            }
+
         unittest_cascade_record = None
         if self.unittest_cascade:
             unittest_cascade_record = {
@@ -231,6 +265,22 @@ class ChaosEater:
                 "cheap_model": llm_model_label(self.unittest_cascade["cheap"]),
                 "expensive_model": llm_model_label(self.unittest_cascade["expensive"]),
                 "rule": "cheap first; escalate to expensive on empty code or pod fail",
+            }
+        analysis_cascade_record = None
+        if self.analysis_cascade:
+            analysis_cascade_record = {
+                "agent": "analysis",
+                "cheap_model": llm_model_label(self.analysis_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.analysis_cascade["expensive"]),
+                "rule": "cheap first; escalate when pod-gone failure but report lacks Deployment guidance",
+            }
+        improvement_cascade_record = None
+        if self.improvement_cascade:
+            improvement_cascade_record = {
+                "agent": "improvement",
+                "cheap_model": llm_model_label(self.improvement_cascade["cheap"]),
+                "expensive_model": llm_model_label(self.improvement_cascade["expensive"]),
+                "rule": "cheap first; escalate on restartPolicy-only reconfig without Deployment/replicas",
             }
         model_routing = {
             "default_model": llm_model_label(self.llm),
@@ -245,6 +295,12 @@ class ChaosEater:
             "cascade_scrope_adjustment": scope_cascade_record,
             "cascade_threshold": threshold_cascade_record,
             "cascade_unittest": unittest_cascade_record,
+            "cascade_steady_state_draft": _pair(self.draft_cascade),
+            "cascade_inspection": _pair(self.inspection_cascade),
+            "cascade_completion_check": _pair(self.completion_cascade),
+            "cascade_fault_scenario": _pair(self.fault_scenario_cascade),
+            "cascade_analysis": analysis_cascade_record,
+            "cascade_improvement": improvement_cascade_record,
         }
         save_json(f"{work_dir}/model_routing.json", model_routing)
         entire_start_time = time.time()

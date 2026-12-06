@@ -1,5 +1,5 @@
 import os
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .llm_agents.reconfiguration_agent import ReconfigurationAgent, ReconfigurationResult
 from .code_repairs import (
@@ -24,15 +24,22 @@ class Improver:
         llm: LLM,
         ce_tool: CEToolBase,
         message_logger: MessageLogger,
-        work_dir: str = "sandbox"
+        work_dir: str = "sandbox",
+        improvement_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         # llm
         self.llm = llm
         self.ce_tool = ce_tool
         self.message_logger = message_logger
         self.work_dir = work_dir
-        # modify k8s yaml
-        self.agent = ReconfigurationAgent(llm, message_logger)
+        # modify k8s yaml (+ optional research cascade)
+        cascade = improvement_cascade or {}
+        self.agent = ReconfigurationAgent(
+            llm,
+            message_logger,
+            cheap_llm=cascade.get("cheap"),
+            escalate_llm=cascade.get("expensive"),
+        )
 
     def reconfigure(
         self,

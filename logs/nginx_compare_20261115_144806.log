@@ -1,0 +1,30 @@
+== 1) foundation smoke ==
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/bp23059/chaos-eater/pipeline_v0/src/foundation_smoke.py", line 254, in <module>
+    main()
+  File "/home/bp23059/chaos-eater/pipeline_v0/src/foundation_smoke.py", line 248, in main
+    summary = run_smoke(root=root, out_dir=Path(args.out_dir), ctx=args.context)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bp23059/chaos-eater/pipeline_v0/src/foundation_smoke.py", line 203, in run_smoke
+    check_nginx_podkill(ctx, root),
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bp23059/chaos-eater/pipeline_v0/src/foundation_smoke.py", line 147, in check_nginx_podkill
+    _run(
+  File "/home/bp23059/chaos-eater/pipeline_v0/src/foundation_smoke.py", line 26, in _run
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 550, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 1209, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 2116, in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+  File "/usr/lib/python3.12/subprocess.py", line 1253, in _check_timeout
+    raise TimeoutExpired(
+subprocess.TimeoutExpired: Command '['kubectl', '--context', 'kind-chaos-eater-cluster', 'delete', 'podchaos', 'v0-nginx-pod-kill', '-n', 'chaos-eater', '--ignore-not-found']' timed out after 60 seconds
+smoke_exit=1
+Smoke FAIL — abort compare

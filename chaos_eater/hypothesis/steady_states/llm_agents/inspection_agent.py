@@ -1,9 +1,9 @@
-from typing import List, Dict, Tuple, Literal, Optional
+from typing import Any, List, Dict, Tuple, Literal, Optional
 
 from .utils import Inspection, run_pod
 from ....preprocessing.preprocessor import ProcessedData
 from ....utils.wrappers import LLM, BaseModel, Field
-from ....utils.llms import build_json_agent, AgentLogger
+from ....utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ....utils.schemas import File
 from ....utils.functions import (
     write_file,
@@ -11,6 +11,7 @@ from ....utils.functions import (
     sanitize_filename,
     MessageLogger
 )
+from ...cascade_util import nonempty_str, record_hypothesis_cascade
 
 INTERVAL_SEC = "1s"
 MAX_DURATION = "5s"
@@ -85,10 +86,16 @@ class InspectionAgent:
         llm: LLM,
         message_logger: MessageLogger,
         namespace: str = "chaos-eater",
+        escalate_llm: Optional[LLM] = None,
+        cheap_llm: Optional[LLM] = None,
     ) -> None:
         self.llm = llm
+        self.cheap_llm = cheap_llm
+        self.escalate_llm = escalate_llm
         self.namespace = namespace
         self.message_logger = message_logger
+        self.cascade_events: List[Dict[str, Any]] = []
+        self._active_llm: Optional[LLM] = None
         # Store base messages for retry support
         self.base_messages: List[Tuple[str, str]] = [
             ("system", SYS_DEFINE_CMD),
@@ -135,15 +142,88 @@ class InspectionAgent:
         error_history = []
 
         #---------------
-        # first attempt
+        # first attempt (cascade: empty/unusable script → expensive once)
         #---------------
-        raw_output, inspection = self.generate_inspection(
-            input_data=input_data,
-            steady_state_draft=steady_state_draft,
-            work_dir=work_dir,
-            agent_logger=agent_logger,
-            retry_context=retry_context
-        )
+        cheap = self.cheap_llm or self.llm
+        self._active_llm = cheap if self.escalate_llm is not None else self.llm
+        try:
+            raw_output, inspection = self.generate_inspection(
+                input_data=input_data,
+                steady_state_draft=steady_state_draft,
+                work_dir=work_dir,
+                agent_logger=agent_logger,
+                retry_context=retry_context,
+                llm=self._active_llm,
+            )
+            if self.escalate_llm is not None:
+                record_hypothesis_cascade(
+                    self.cascade_events,
+                    {
+                        "action": "cheap_ok",
+                        "model": llm_model_label(cheap),
+                        "from_model": llm_model_label(cheap),
+                        "escalated": False,
+                        "detail": "inspection script usable",
+                        "steady_state": steady_state_draft.get("name"),
+                    },
+                    agent="state_inspection",
+                    criterion="nonempty_inspection_script",
+                    work_dir=work_dir,
+                    summary_name="cascade_summary_inspection.json",
+                    cheap_llm=cheap,
+                    expensive_llm=self.escalate_llm,
+                    agent_logger=agent_logger,
+                )
+        except (TypeError, ValueError, UnboundLocalError) as exc:
+            if self.escalate_llm is None:
+                raise
+            self._active_llm = self.escalate_llm
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "escalate",
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm),
+                    "model": llm_model_label(self.escalate_llm),
+                    "escalated": True,
+                    "detail": str(exc),
+                    "steady_state": steady_state_draft.get("name"),
+                },
+                agent="state_inspection",
+                criterion="nonempty_inspection_script",
+                work_dir=work_dir,
+                summary_name="cascade_summary_inspection.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
+            raw_output, inspection = self.generate_inspection(
+                input_data=input_data,
+                steady_state_draft=steady_state_draft,
+                work_dir=work_dir,
+                agent_logger=agent_logger,
+                retry_context=retry_context,
+                llm=self._active_llm,
+            )
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "expensive_ok",
+                    "model": llm_model_label(self.escalate_llm),
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm),
+                    "escalated": True,
+                    "detail": "inspection script accepted after escalate",
+                    "steady_state": steady_state_draft.get("name"),
+                },
+                agent="state_inspection",
+                criterion="nonempty_inspection_script",
+                work_dir=work_dir,
+                summary_name="cascade_summary_inspection.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
         output_history.append(raw_output)
 
         #-----------------------------------------
@@ -182,12 +262,29 @@ class InspectionAgent:
                 mod_count=mod_count,
                 output_history=output_history,
                 error_history=error_history,
-                agent_logger=agent_logger
+                agent_logger=agent_logger,
+                llm=self._active_llm,
             )
             output_history.append(raw_output)
 
         return inspection
-    
+
+    @staticmethod
+    def _inspection_ok(payload: Any) -> Tuple[bool, str]:
+        if not isinstance(payload, dict):
+            return False, "inspection is not an object"
+        tool_type = payload.get("tool_type")
+        tool = payload.get("tool") if isinstance(payload.get("tool"), dict) else {}
+        script = tool.get("script")
+        duration = tool.get("duration")
+        if tool_type not in ("k8s", "k6"):
+            return False, f"invalid tool_type: {tool_type}"
+        if not nonempty_str(script):
+            return False, "empty inspection script"
+        if duration is None or (isinstance(duration, str) and not duration.strip()):
+            return False, "empty inspection duration"
+        return True, "inspection script usable"
+
     def generate_inspection(
         self,
         input_data: ProcessedData,
@@ -197,14 +294,17 @@ class InspectionAgent:
         output_history: List[dict] = [],
         error_history: List[str] = [],
         agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
+        retry_context: Optional[dict] = None,
+        llm: Optional[LLM] = None,
     ) -> Tuple[dict, Inspection]:
         #----------------
         # initialization
         #----------------
+        use_llm = llm or self._active_llm or self.llm
         cb = agent_logger and agent_logger.get_callback(
             phase="hypothesis",
-            agent_name=f"state_inspection_{len(output_history)}"
+            agent_name=f"state_inspection_{len(output_history)}",
+            llm=use_llm,
         )
 
         #---------------------------------------
@@ -218,7 +318,7 @@ class InspectionAgent:
             chat_messages.append(("human", USER_REWRITE_INSPECTION.replace("{error_message}", error.replace('{', '{{').replace('}', '}}'))))
         # build an agent
         agent = build_json_agent(
-            llm=self.llm,
+            llm=use_llm,
             chat_messages=chat_messages,
             pydantic_object=_Inspection,
             is_async=False
@@ -227,6 +327,11 @@ class InspectionAgent:
         #------------------------------
         # generate a inspection script
         #------------------------------
+        inspection: dict = {}
+        tool_type = None
+        code = None
+        duration = None
+        fname = None
         for inspection in agent.stream({
             "user_input": input_data.to_k8s_overview_str(),
             "ce_instructions": input_data.ce_instructions,
@@ -258,10 +363,13 @@ class InspectionAgent:
                             text += f"```javascript {fname}\n{code}\n```"
             self.message_logger.stream(text)
         self.message_logger.stream(text, final=True)
-        
+
         #----------
         # epilogue
         #----------
+        ok, detail = self._inspection_ok(inspection if isinstance(inspection, dict) else {})
+        if not ok:
+            raise ValueError(detail)
         if tool_type not in ["k8s", "k6"]:
             raise TypeError(f"Invalid tool type selected: {tool_type}. Select either 'k8s' or 'k6'.")
         fpath = f"{work_dir}/{fname}"

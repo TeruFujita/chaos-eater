@@ -214,6 +214,9 @@ def run_c0(
     cascade_scrope_adjustment: dict[str, str] | None = None,
     cascade_threshold: dict[str, str] | None = None,
     cascade_unittest: dict[str, str] | None = None,
+    cascade_hypothesis: dict[str, str] | None = None,
+    cascade_analysis: dict[str, str] | None = None,
+    cascade_improvement: dict[str, str] | None = None,
     kube_context: str = DEFAULT_CTX,
     ce_instructions: str = DEFAULT_INSTRUCT,
     timeout_s: float = 7200.0,
@@ -305,6 +308,21 @@ def run_c0(
         body["cascade_unittest"] = {
             "cheap_model": cascade_unittest.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
             "expensive_model": cascade_unittest.get("expensive_model") or model_name,
+        }
+    if cascade_hypothesis:
+        body["cascade_hypothesis"] = {
+            "cheap_model": cascade_hypothesis.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_hypothesis.get("expensive_model") or model_name,
+        }
+    if cascade_analysis:
+        body["cascade_analysis"] = {
+            "cheap_model": cascade_analysis.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_analysis.get("expensive_model") or model_name,
+        }
+    if cascade_improvement:
+        body["cascade_improvement"] = {
+            "cheap_model": cascade_improvement.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
+            "expensive_model": cascade_improvement.get("expensive_model") or model_name,
         }
     slots: dict[str, Any] = {}
     if slot_verify != "llm" or verify_fixtures:
@@ -403,6 +421,31 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--cascade-hypothesis",
+        action="store_true",
+        help=(
+            "Research: cascade the whole hypothesis phase "
+            "(mini → 4o). Existing per-agent flags still override. "
+            "Draft/inspection/completion/fault-scenario escalate on empty output."
+        ),
+    )
+    parser.add_argument(
+        "--cascade-analysis",
+        action="store_true",
+        help=(
+            "Research: cascade analysis "
+            "(cheap → expensive when pod-gone failure but report lacks Deployment guidance)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-improvement",
+        action="store_true",
+        help=(
+            "Research: cascade improvement/reconfiguration "
+            "(cheap → expensive on restartPolicy-only without Deployment/replicas)"
+        ),
+    )
+    parser.add_argument(
         "--cascade-cheap-model",
         default=DEFAULT_CASCADE_CHEAP,
         help=(
@@ -495,6 +538,9 @@ def main() -> None:
     cascade_scrope_adjustment = _cascade_cfg(args.cascade_scrope_adjustment)
     cascade_threshold = _cascade_cfg(args.cascade_threshold)
     cascade_unittest = _cascade_cfg(args.cascade_unittest)
+    cascade_hypothesis = _cascade_cfg(args.cascade_hypothesis)
+    cascade_analysis = _cascade_cfg(args.cascade_analysis)
+    cascade_improvement = _cascade_cfg(args.cascade_improvement)
     summary = run_c0(
         api=args.api,
         out_dir=Path(args.out_dir),
@@ -505,6 +551,9 @@ def main() -> None:
         cascade_scrope_adjustment=cascade_scrope_adjustment,
         cascade_threshold=cascade_threshold,
         cascade_unittest=cascade_unittest,
+        cascade_hypothesis=cascade_hypothesis,
+        cascade_analysis=cascade_analysis,
+        cascade_improvement=cascade_improvement,
         kube_context=args.kube_context,
         timeout_s=args.timeout_s,
         poll_s=args.poll_s,

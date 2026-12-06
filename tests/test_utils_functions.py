@@ -242,6 +242,15 @@ class TestTimeOperations:
         def test_zero(self):
             assert parse_time("0") == 0
 
+        def test_bare_numeric_string_as_seconds(self):
+            # LLM often emits "60" without a unit; treat as seconds.
+            assert parse_time("60") == 60
+            assert parse_time("5") == 5
+
+        def test_numeric_types_as_seconds(self):
+            assert parse_time(60) == 60
+            assert parse_time(60.0) == 60
+
     class TestAddTimeunit:
         def test_zero(self):
             assert add_timeunit(0) == "0"

@@ -1,0 +1,56 @@
+PULL kbudde/rabbitmq-exporter
+Using default tag: latest
+latest: Pulling from kbudde/rabbitmq-exporter
+6235733b802d: Pulling fs layer
+10106c4eb5dd: Pulling fs layer
+6235733b802d: Verifying Checksum
+6235733b802d: Download complete
+10106c4eb5dd: Verifying Checksum
+10106c4eb5dd: Download complete
+6235733b802d: Pull complete
+10106c4eb5dd: Pull complete
+Digest: sha256:12f27d6d84e6dbdd72c6bc2605e48af9910517394483c1dfa3230e49d3e32107
+Status: Downloaded newer image for kbudde/rabbitmq-exporter:latest
+docker.io/kbudde/rabbitmq-exporter:latest
+Image: "kbudde/rabbitmq-exporter" with ID "sha256:b528a8747f4e7e123ed3840e5aaaa64f78883101822e3f7ce8a14880aa09261d" not yet present on node "chaos-eater-cluster-control-plane", loading...
+PULL mongo
+Using default tag: latest
+latest: Pulling from library/mongo
+517b871c26ea: Pulling fs layer
+96aae9022e0e: Pulling fs layer
+fa809973d4d2: Pulling fs layer
+305c7f70d8b4: Pulling fs layer
+5dbb4ecf4262: Pulling fs layer
+dfeac3f920ae: Pulling fs layer
+6ce4a72a46f3: Pulling fs layer
+8ec6dbad104f: Pulling fs layer
+246c7eb17a29: Pulling fs layer
+305c7f70d8b4: Waiting
+6ce4a72a46f3: Waiting
+8ec6dbad104f: Waiting
+5dbb4ecf4262: Waiting
+dfeac3f920ae: Waiting
+246c7eb17a29: Waiting
+96aae9022e0e: Verifying Checksum
+96aae9022e0e: Download complete
+fa809973d4d2: Download complete
+517b871c26ea: Download complete
+305c7f70d8b4: Verifying Checksum
+305c7f70d8b4: Download complete
+5dbb4ecf4262: Verifying Checksum
+5dbb4ecf4262: Download complete
+dfeac3f920ae: Verifying Checksum
+dfeac3f920ae: Download complete
+6ce4a72a46f3: Verifying Checksum
+6ce4a72a46f3: Download complete
+246c7eb17a29: Verifying Checksum
+246c7eb17a29: Download complete
+517b871c26ea: Pull complete
+96aae9022e0e: Pull complete
+fa809973d4d2: Pull complete
+8ec6dbad104f: Verifying Checksum
+8ec6dbad104f: Download complete
+305c7f70d8b4: Pull complete
+5dbb4ecf4262: Pull complete
+dfeac3f920ae: Pull complete
+6ce4a72a46f3: Pull complete

@@ -1,9 +1,10 @@
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ....preprocessing.preprocessor import ProcessedData
 from ....utils.wrappers import LLM, BaseModel, Field
-from ....utils.llms import build_json_agent, AgentLogger
+from ....utils.llms import build_json_agent, AgentLogger, llm_model_label
 from ....utils.functions import MessageLogger
+from ...cascade_util import nonempty_str, record_hypothesis_cascade
 
 
 #---------
@@ -51,15 +52,32 @@ class SteadyStateDraftAgent:
     def __init__(
         self,
         llm: LLM,
-        message_logger: MessageLogger
+        message_logger: MessageLogger,
+        escalate_llm: Optional[LLM] = None,
+        cheap_llm: Optional[LLM] = None,
     ) -> None:
         self.llm = llm
+        self.cheap_llm = cheap_llm
+        self.escalate_llm = escalate_llm
         self.message_logger = message_logger
+        self.cascade_events: List[Dict[str, Any]] = []
         # Store base messages instead of building agent (for retry support)
         self.base_messages: List[Tuple[str, str]] = [
             ("system", SYS_DRAFT_STEADY_STATE),
             ("human", USER_DRAFT_STEADY_STATE)
         ]
+
+    @staticmethod
+    def _draft_ok(draft: Any) -> Tuple[bool, str]:
+        if not isinstance(draft, dict):
+            return False, "draft is not an object"
+        if not nonempty_str(draft.get("name")):
+            return False, "empty steady-state name"
+        if not nonempty_str(draft.get("thought")):
+            return False, "empty steady-state thought"
+        if not nonempty_str(draft.get("manifest")):
+            return False, "empty manifest"
+        return True, "draft usable"
 
     def _escape_braces(self, text: str) -> str:
         """Escape curly braces for LangChain template."""
@@ -82,32 +100,29 @@ class SteadyStateDraftAgent:
 
         return messages
 
-    def draft_steady_state(
+    def _stream_draft(
         self,
+        llm: LLM,
         input_data: ProcessedData,
         predefined_steady_states: list,
         prev_check_thought: str,
-        agent_logger: Optional[AgentLogger] = None,
-        retry_context: Optional[dict] = None
+        agent_logger: Optional[AgentLogger],
+        retry_context: Optional[dict],
     ) -> Dict[str, str]:
-        # initialization
         cb = agent_logger and agent_logger.get_callback(
             phase="hypothesis",
-            agent_name="steady_state_draft"
+            agent_name="steady_state_draft",
+            llm=llm,
         )
-
-        # Build messages (with retry history if present)
         messages = self._build_messages(retry_context)
-
-        # Build agent dynamically
         agent = build_json_agent(
-            llm=self.llm,
+            llm=llm,
             chat_messages=messages,
             pydantic_object=SteadyStateDraft,
-            is_async=False
+            is_async=False,
         )
-
-        # stream the response
+        steady_state: Dict[str, str] = {}
+        text = ""
         for steady_state in agent.stream({
             "user_input": input_data.to_k8s_overview_str(),
             "ce_instructions": input_data.ce_instructions,
@@ -122,4 +137,68 @@ class SteadyStateDraftAgent:
                 text += thought
             self.message_logger.stream(text)
         self.message_logger.stream(text, final=True)
+        return steady_state
+
+    def draft_steady_state(
+        self,
+        input_data: ProcessedData,
+        predefined_steady_states: list,
+        prev_check_thought: str,
+        agent_logger: Optional[AgentLogger] = None,
+        retry_context: Optional[dict] = None,
+        work_dir: Optional[str] = None,
+    ) -> Dict[str, str]:
+        cheap = self.cheap_llm or self.llm
+        active = cheap if self.escalate_llm is not None else self.llm
+        steady_state = self._stream_draft(
+            active, input_data, predefined_steady_states, prev_check_thought,
+            agent_logger, retry_context,
+        )
+        ok, detail = self._draft_ok(steady_state)
+        escalated = False
+        if self.escalate_llm is not None and not ok:
+            escalated = True
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "escalate",
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm),
+                    "model": llm_model_label(self.escalate_llm),
+                    "escalated": True,
+                    "detail": detail,
+                },
+                agent="steady_state_draft",
+                criterion="nonempty_draft",
+                work_dir=work_dir,
+                summary_name="cascade_summary_steady_state_draft.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
+            active = self.escalate_llm
+            steady_state = self._stream_draft(
+                active, input_data, predefined_steady_states, prev_check_thought,
+                agent_logger, retry_context,
+            )
+            ok, detail = self._draft_ok(steady_state)
+        if self.escalate_llm is not None:
+            record_hypothesis_cascade(
+                self.cascade_events,
+                {
+                    "action": "cheap_ok" if not escalated else ("expensive_ok" if ok else "expensive_fail"),
+                    "model": llm_model_label(active),
+                    "from_model": llm_model_label(cheap),
+                    "to_model": llm_model_label(self.escalate_llm) if escalated else None,
+                    "escalated": escalated,
+                    "detail": detail,
+                },
+                agent="steady_state_draft",
+                criterion="nonempty_draft",
+                work_dir=work_dir,
+                summary_name="cascade_summary_steady_state_draft.json",
+                cheap_llm=cheap,
+                expensive_llm=self.escalate_llm,
+                agent_logger=agent_logger,
+            )
         return steady_state

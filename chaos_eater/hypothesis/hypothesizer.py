@@ -53,6 +53,10 @@ class Hypothesizer:
         fault_refiner_cascade: Optional[Dict[str, LLM]] = None,
         threshold_cascade: Optional[Dict[str, LLM]] = None,
         unittest_cascade: Optional[Dict[str, LLM]] = None,
+        draft_cascade: Optional[Dict[str, LLM]] = None,
+        inspection_cascade: Optional[Dict[str, LLM]] = None,
+        completion_cascade: Optional[Dict[str, LLM]] = None,
+        fault_scenario_cascade: Optional[Dict[str, LLM]] = None,
     ) -> None:
         self.llm = llm
         self.ce_tool = ce_tool
@@ -70,6 +74,9 @@ class Hypothesizer:
             max_mod_loop=max_mod_loop,
             threshold_cascade=threshold_cascade,
             unittest_cascade=unittest_cascade,
+            draft_cascade=draft_cascade,
+            inspection_cascade=inspection_cascade,
+            completion_cascade=completion_cascade,
         )
         # Research: optional fault_refiner-only cascade {cheap, expensive}.
         cascade = fault_refiner_cascade or {}
@@ -81,6 +88,7 @@ class Hypothesizer:
             namespace=namespace,
             refiner_llm=cascade.get("cheap"),
             refiner_escalate_llm=cascade.get("expensive"),
+            scenario_cascade=fault_scenario_cascade,
         )
 
     def hypothesize(
