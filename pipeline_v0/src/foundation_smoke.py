@@ -139,6 +139,113 @@ def check_chaos_mesh(ctx: str) -> dict[str, Any]:
     return _check("E3_chaos_mesh", ok, f"running={running}/{len(items)}")
 
 
+def _uses_nginx_plus(project_path: str) -> bool:
+    return "nginx-plus" in (project_path or "").replace("\\", "/")
+
+
+def check_nginx_plus_podkill(ctx: str, root: Path) -> dict[str, Any]:
+    """T1 deploy nginx-plus + T2 pod-kill on frontend: Deployment must recover Ready replicas."""
+    example_dir = root / "examples/nginx-plus"
+    manifests = [
+        example_dir / "deployment-frontend.yaml",
+        example_dir / "service-frontend.yaml",
+        example_dir / "deployment-backend.yaml",
+        example_dir / "service-backend.yaml",
+    ]
+    fault_yaml = root / "pipeline_v0/fixtures/nginx/faults/pod-kill.yaml"
+    for m in manifests:
+        if not m.is_file():
+            return _check("E4_nginx_plus_podkill", False, f"missing manifest: {m}")
+    _run(
+        [
+            "kubectl",
+            "--context",
+            ctx,
+            "delete",
+            "deployment,service",
+            "-l",
+            "tier",
+            "-n",
+            "default",
+            "--ignore-not-found",
+            "--wait=false",
+        ],
+        timeout=60,
+    )
+    _run(
+        [
+            "kubectl",
+            "--context",
+            ctx,
+            "delete",
+            "podchaos",
+            "v0-nginx-pod-kill",
+            "-n",
+            "chaos-eater",
+            "--ignore-not-found",
+            "--wait=false",
+        ],
+        timeout=30,
+    )
+    time.sleep(1)
+    try:
+        for m in manifests:
+            apply = _run(["kubectl", "--context", ctx, "apply", "-f", str(m)])
+            if apply.returncode != 0:
+                return _check(
+                    "E4_nginx_plus_podkill",
+                    False,
+                    f"apply failed {m.name}: {apply.stderr[:200]}",
+                )
+        wait = _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "wait",
+                "--for=condition=Available",
+                "deployment/example-deployment",
+                "-n",
+                "default",
+                "--timeout=180s",
+            ],
+            timeout=200,
+        )
+        if wait.returncode != 0:
+            return _check("E4_nginx_plus_podkill", False, "frontend deployment not Available before inject")
+        inj = _run(["kubectl", "--context", ctx, "apply", "-f", str(fault_yaml)])
+        if inj.returncode != 0:
+            return _check("E4_nginx_plus_podkill", False, f"apply fault failed: {inj.stderr[:200]}")
+        time.sleep(15)
+        again = _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "wait",
+                "--for=condition=Available",
+                "deployment/example-deployment",
+                "-n",
+                "default",
+                "--timeout=180s",
+            ],
+            timeout=200,
+        )
+        return _check(
+            "E4_nginx_plus_podkill",
+            again.returncode == 0,
+            "frontend Available after PodChaos"
+            if again.returncode == 0
+            else "frontend not Available after PodChaos",
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _check(
+            "E4_nginx_plus_podkill",
+            False,
+            f"TimeoutExpired: {exc.cmd!r}",
+        )
+
+
 def check_nginx_podkill(ctx: str, root: Path) -> dict[str, Any]:
     """T1 deploy + T2 pod-kill: pod must disappear (Never)."""
     pod_yaml = root / "examples/nginx/pod.yaml"
@@ -217,14 +324,25 @@ def check_nginx_podkill(ctx: str, root: Path) -> dict[str, Any]:
         )
 
 
-def run_smoke(*, root: Path, out_dir: Path, ctx: str = "kind-chaos-eater-cluster") -> dict[str, Any]:
+def run_smoke(
+    *,
+    root: Path,
+    out_dir: Path,
+    ctx: str = "kind-chaos-eater-cluster",
+    project_path: str = "examples/nginx",
+) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    workload = (
+        check_nginx_plus_podkill(ctx, root)
+        if _uses_nginx_plus(project_path)
+        else check_nginx_podkill(ctx, root)
+    )
     checks = [
         check_disk_root(),
         check_api_mem(),
         check_kind_ready(ctx),
         check_chaos_mesh(ctx),
-        check_nginx_podkill(ctx, root),
+        workload,
     ]
     # Shared host / is chronically full (not our experiment artifacts). Record but do not fail.
     for c in checks:
@@ -265,8 +383,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--context", default="kind-chaos-eater-cluster")
+    parser.add_argument("--project-path", default="examples/nginx")
     args = parser.parse_args()
-    summary = run_smoke(root=root, out_dir=Path(args.out_dir), ctx=args.context)
+    summary = run_smoke(
+        root=root,
+        out_dir=Path(args.out_dir),
+        ctx=args.context,
+        project_path=args.project_path,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     raise SystemExit(0 if summary["verdict"] == "PASS" else 1)
 

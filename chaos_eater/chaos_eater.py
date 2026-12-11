@@ -51,6 +51,7 @@ class ChaosEater:
         scope_adjustment_cascade: Optional[Dict[str, LLM]] = None,
         threshold_cascade: Optional[Dict[str, LLM]] = None,
         unittest_cascade: Optional[Dict[str, LLM]] = None,
+        unittest_agent_llm: Optional[LLM] = None,
         draft_cascade: Optional[Dict[str, LLM]] = None,
         inspection_cascade: Optional[Dict[str, LLM]] = None,
         completion_cascade: Optional[Dict[str, LLM]] = None,
@@ -69,7 +70,8 @@ class ChaosEater:
         self.fault_refiner_cascade = dict(fault_refiner_cascade or {})
         self.scope_adjustment_cascade = dict(scope_adjustment_cascade or {})
         self.threshold_cascade = dict(threshold_cascade or {})
-        self.unittest_cascade = dict(unittest_cascade or {})
+        self.unittest_cascade = dict(unittest_cascade or {}) if unittest_cascade else {}
+        self.unittest_agent_llm = unittest_agent_llm
         self.draft_cascade = dict(draft_cascade or {})
         self.inspection_cascade = dict(inspection_cascade or {})
         self.completion_cascade = dict(completion_cascade or {})
@@ -96,6 +98,7 @@ class ChaosEater:
             fault_refiner_cascade=self.fault_refiner_cascade or None,
             threshold_cascade=self.threshold_cascade or None,
             unittest_cascade=self.unittest_cascade or None,
+            unittest_agent_llm=self.unittest_agent_llm,
             draft_cascade=self.draft_cascade or None,
             inspection_cascade=self.inspection_cascade or None,
             completion_cascade=self.completion_cascade or None,

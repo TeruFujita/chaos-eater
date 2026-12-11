@@ -24,6 +24,10 @@ DEFAULT_NGINX_REPAIR_FIXTURES = [
     "pipeline_v0/fixtures/nginx/repair/pod_to_deployment_replicas3.yaml",
 ]
 
+DEFAULT_NGINX_PLUS_REPAIR_FIXTURES = [
+    "pipeline_v0/fixtures/nginx-plus/repair/scale_frontend_replicas4.yaml",
+]
+
 
 def _repo_root() -> Path:
     # chaos_eater/improvement/this_file.py → repo root
@@ -37,6 +41,8 @@ def resolve_repair_fixtures(
     if repair_fixtures:
         return list(repair_fixtures)
     pp = (project_path or "").replace("\\", "/")
+    if "nginx-plus" in pp:
+        return list(DEFAULT_NGINX_PLUS_REPAIR_FIXTURES)
     if "nginx" in pp:
         return list(DEFAULT_NGINX_REPAIR_FIXTURES)
     raise ValueError(

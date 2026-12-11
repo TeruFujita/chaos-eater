@@ -56,7 +56,12 @@ def expand_phase_models(default_model: str, overrides: dict[str, str] | None = N
     return out
 
 
-def run_shared_smoke(out_dir: Path, *, attempt: int = 1) -> tuple[bool, str]:
+def run_shared_smoke(
+    out_dir: Path,
+    *,
+    attempt: int = 1,
+    project_path: str = "examples/nginx",
+) -> tuple[bool, str]:
     """Run the shared foundation smoke (includes the API memory check E1).
 
     The smoke writes into <out_dir>/smoke/ so the verdict always belongs to this run.
@@ -71,7 +76,15 @@ def run_shared_smoke(out_dir: Path, *, attempt: int = 1) -> tuple[bool, str]:
         smoke_dir.rename(out_dir / f"smoke_attempt_{n}")
     smoke_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["python3", "-m", "pipeline_v0.src.foundation_smoke", "--out-dir", str(smoke_dir)],
+        [
+            "python3",
+            "-m",
+            "pipeline_v0.src.foundation_smoke",
+            "--out-dir",
+            str(smoke_dir),
+            "--project-path",
+            project_path,
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -92,6 +105,7 @@ def run_shared_smoke_with_heal(
     kube_context: str = DEFAULT_CTX,
     smoke_attempts: int = DEFAULT_SMOKE_ATTEMPTS,
     smoke_heal: bool = True,
+    project_path: str = "examples/nginx",
 ) -> tuple[bool, str, list[dict[str, Any]]]:
     """Smoke gate with optional env heal + retry on failure.
 
@@ -101,7 +115,7 @@ def run_shared_smoke_with_heal(
     log: list[dict[str, Any]] = []
     last_reason = "smoke not run"
     for i in range(1, attempts + 1):
-        ok, reason = run_shared_smoke(out_dir, attempt=i)
+        ok, reason = run_shared_smoke(out_dir, attempt=i, project_path=project_path)
         entry: dict[str, Any] = {
             "attempt": i,
             "ok": ok,
@@ -123,6 +137,7 @@ def run_shared_smoke_with_heal(
             root=ROOT,
             ctx=kube_context,
             log_path=out_dir / "smoke_heal.jsonl",
+            project_path=project_path,
         )
         entry["heal"] = {"ok": heal.get("ok"), "steps": [s.get("name") for s in heal.get("steps", [])]}
         log.append(entry)
@@ -214,6 +229,7 @@ def run_c0(
     cascade_scrope_adjustment: dict[str, str] | None = None,
     cascade_threshold: dict[str, str] | None = None,
     cascade_unittest: dict[str, str] | None = None,
+    cascade_unittest_disabled: bool = False,
     cascade_hypothesis: dict[str, str] | None = None,
     cascade_analysis: dict[str, str] | None = None,
     cascade_improvement: dict[str, str] | None = None,
@@ -247,6 +263,7 @@ def run_c0(
             kube_context=kube_context,
             smoke_attempts=smoke_attempts,
             smoke_heal=smoke_heal,
+            project_path=project_path,
         )
         if not smoke_ok:
             summary = {
@@ -309,6 +326,8 @@ def run_c0(
             "cheap_model": cascade_unittest.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
             "expensive_model": cascade_unittest.get("expensive_model") or model_name,
         }
+    if cascade_unittest_disabled:
+        body["cascade_unittest_disabled"] = True
     if cascade_hypothesis:
         body["cascade_hypothesis"] = {
             "cheap_model": cascade_hypothesis.get("cheap_model") or DEFAULT_CASCADE_CHEAP,
@@ -418,6 +437,14 @@ def main() -> None:
         help=(
             "Research: cascade unittest_writing "
             "(cheap → expensive on empty code or pod fail)"
+        ),
+    )
+    parser.add_argument(
+        "--cascade-unittest-disabled",
+        action="store_true",
+        help=(
+            "Research: unittest_writing uses --model only; "
+            "does not inherit --cascade-hypothesis (no mini→4o for unittest)"
         ),
     )
     parser.add_argument(
@@ -551,6 +578,7 @@ def main() -> None:
         cascade_scrope_adjustment=cascade_scrope_adjustment,
         cascade_threshold=cascade_threshold,
         cascade_unittest=cascade_unittest,
+        cascade_unittest_disabled=args.cascade_unittest_disabled,
         cascade_hypothesis=cascade_hypothesis,
         cascade_analysis=cascade_analysis,
         cascade_improvement=cascade_improvement,

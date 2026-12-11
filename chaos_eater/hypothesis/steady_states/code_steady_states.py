@@ -33,6 +33,10 @@ DEFAULT_NGINX_FIXTURES = [
     "pipeline_v0/fixtures/nginx/verify/pod_running.py",
 ]
 
+DEFAULT_NGINX_PLUS_FIXTURES = [
+    "pipeline_v0/fixtures/nginx-plus/verify/tier_running.py",
+]
+
 
 def _repo_root() -> Path:
     # chaos_eater/hypothesis/steady_states/this_file.py → repo root
@@ -46,6 +50,8 @@ def resolve_verify_fixtures(
     if verify_fixtures:
         return list(verify_fixtures)
     pp = (project_path or "").replace("\\", "/")
+    if "nginx-plus" in pp:
+        return list(DEFAULT_NGINX_PLUS_FIXTURES)
     if "nginx" in pp:
         return list(DEFAULT_NGINX_FIXTURES)
     raise ValueError(

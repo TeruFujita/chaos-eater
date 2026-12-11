@@ -171,8 +171,50 @@ def schedule_probe(
     ctx: str = DEFAULT_CTX,
     root: Path,
     timeout_s: int = 90,
+    project_path: str = "examples/nginx",
 ) -> dict[str, Any]:
-    """Apply nginx example-pod and wait Ready (same symptom smoke E4 hits)."""
+    """Apply workload and wait Ready/Available (aligned with foundation smoke E4)."""
+    pp = (project_path or "").replace("\\", "/")
+    if "nginx-plus" in pp:
+        example_dir = root / "examples/nginx-plus"
+        manifests = [
+            example_dir / "deployment-frontend.yaml",
+            example_dir / "service-frontend.yaml",
+            example_dir / "deployment-backend.yaml",
+            example_dir / "service-backend.yaml",
+        ]
+        _kubectl(
+            ctx,
+            "-n",
+            "default",
+            "delete",
+            "deployment,service",
+            "-l",
+            "tier",
+            "--ignore-not-found",
+            "--wait=false",
+        )
+        time.sleep(2)
+        for m in manifests:
+            apply = _kubectl(ctx, "-n", "default", "apply", "-f", str(m))
+            if apply.returncode != 0:
+                return {"ok": False, "step": f"apply_{m.name}", "stderr": (apply.stderr or "")[:300]}
+        wait = _kubectl(
+            ctx,
+            "-n",
+            "default",
+            "wait",
+            "--for=condition=Available",
+            "deployment/example-deployment",
+            f"--timeout={timeout_s}s",
+            timeout=timeout_s + 30,
+        )
+        return {
+            "ok": wait.returncode == 0,
+            "step": "wait_frontend_available",
+            "stderr": (wait.stderr or "")[:300],
+        }
+
     pod_yaml = root / "examples/nginx/pod.yaml"
     _kubectl(ctx, "-n", "default", "delete", "pod", "example-pod", "--ignore-not-found", "--wait=false")
     time.sleep(2)
@@ -203,6 +245,7 @@ def heal_environment(
     restart_kind: bool = True,
     restart_api_container: bool = True,
     log_path: Path | None = None,
+    project_path: str = "examples/nginx",
 ) -> dict[str, Any]:
     """Run a recovery sequence and return a structured report."""
     report: dict[str, Any] = {"ts": time.time(), "ctx": ctx, "steps": []}
@@ -217,7 +260,7 @@ def heal_environment(
         add("restart_kind_node", restart_kind_node())
     add("wait_control_plane", wait_control_plane(ctx=ctx))
     add("chaos_mesh_ready", ensure_chaos_mesh_ready(ctx=ctx))
-    add("schedule_probe", schedule_probe(ctx=ctx, root=root))
+    add("schedule_probe", schedule_probe(ctx=ctx, root=root, project_path=project_path))
 
     report["ok"] = all(
         s.get("ok", s.get("docs_ready", s.get("restart_ok", True)))

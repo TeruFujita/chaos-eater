@@ -41,7 +41,8 @@ def resolve_inject_fixtures(
     if inject_fixtures:
         return list(inject_fixtures)
     pp = (project_path or "").replace("\\", "/")
-    if "nginx" in pp:
+    # nginx-plus keeps frontend selector app=example (same pod-kill fixture as nginx).
+    if "nginx-plus" in pp or "nginx" in pp:
         return list(DEFAULT_NGINX_FAULT_FIXTURES)
     raise ValueError(
         "slots.inject=code needs inject_fixtures, or project_path containing 'nginx' "

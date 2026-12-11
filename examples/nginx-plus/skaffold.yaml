@@ -1,0 +1,10 @@
+apiVersion: skaffold/v3
+kind: Config
+metadata:
+  name: nginx-plus
+manifests:
+  rawYaml:
+    - deployment-frontend.yaml
+    - service-frontend.yaml
+    - deployment-backend.yaml
+    - service-backend.yaml

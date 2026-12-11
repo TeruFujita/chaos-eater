@@ -114,6 +114,13 @@ class ChaosEaterJobRequest(BaseModel):
             '"expensive_model":"openai/gpt-4o-2024-08-06"}.'
         ),
     )
+    cascade_unittest_disabled: bool = Field(
+        default=False,
+        description=(
+            "If true, unittest_writing does not inherit cascade_hypothesis; "
+            "uses model_name only (no mini→4o escalate for unittest)."
+        ),
+    )
     # Research cascade: analysis (post-experiment report).
     cascade_analysis: Optional[Dict[str, str]] = Field(
         default=None,
@@ -1176,7 +1183,19 @@ async def run_chaos_eater_cycle(
 
         hypothesis_cascade = _load_agent_cascade(request.cascade_hypothesis, "cascade_hypothesis")
         threshold_cascade = _load_agent_cascade(request.cascade_threshold, "cascade_threshold") or hypothesis_cascade
-        unittest_cascade = _load_agent_cascade(request.cascade_unittest, "cascade_unittest") or hypothesis_cascade
+        unittest_cascade_cfg = _load_agent_cascade(request.cascade_unittest, "cascade_unittest")
+        if request.cascade_unittest_disabled:
+            unittest_cascade = None
+        elif unittest_cascade_cfg is not None:
+            unittest_cascade = unittest_cascade_cfg
+        else:
+            unittest_cascade = hypothesis_cascade
+        unittest_agent_llm = llm if request.cascade_unittest_disabled else None
+        if request.cascade_unittest_disabled:
+            logger.info(
+                "cascade_unittest_disabled: unittest_writing uses model_name=%s only",
+                request.model_name,
+            )
         draft_cascade = hypothesis_cascade
         inspection_cascade = hypothesis_cascade
         completion_cascade = hypothesis_cascade
@@ -1198,6 +1217,7 @@ async def run_chaos_eater_cycle(
             scope_adjustment_cascade=scope_adjustment_cascade,
             threshold_cascade=threshold_cascade,
             unittest_cascade=unittest_cascade,
+            unittest_agent_llm=unittest_agent_llm,
             draft_cascade=draft_cascade,
             inspection_cascade=inspection_cascade,
             completion_cascade=completion_cascade,

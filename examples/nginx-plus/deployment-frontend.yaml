@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-deployment
+  labels:
+    app: example
+    tier: frontend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: example
+      tier: frontend
+  template:
+    metadata:
+      labels:
+        app: example
+        tier: frontend
+    spec:
+      containers:
+        - name: example-container
+          image: nginx:1.17.1
+          ports:
+            - containerPort: 80

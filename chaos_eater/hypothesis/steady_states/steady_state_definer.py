@@ -87,6 +87,7 @@ class SteadyStateDefiner:
         max_mod_loop: int = 5,
         threshold_cascade: Optional[Dict[str, LLM]] = None,
         unittest_cascade: Optional[Dict[str, LLM]] = None,
+        unittest_llm: Optional[LLM] = None,
         draft_cascade: Optional[Dict[str, LLM]] = None,
         inspection_cascade: Optional[Dict[str, LLM]] = None,
         completion_cascade: Optional[Dict[str, LLM]] = None,
@@ -117,7 +118,7 @@ class SteadyStateDefiner:
             escalate_llm=th.get("expensive"),
         )
         self.unittest_agent   = UnittestAgent(
-            llm,
+            unittest_llm or llm,
             message_logger,
             cheap_llm=ut.get("cheap"),
             escalate_llm=ut.get("expensive"),
