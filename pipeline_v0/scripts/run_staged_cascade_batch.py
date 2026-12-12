@@ -4,7 +4,7 @@
 E (段階2): hypothesis cascade + unittest 4o, scrope stays 4o (no scrope cascade).
 F (段階4): E + scrope cascade.
 
-Runs until TARGET completed cycles or MAX_ATTEMPTS tries. Heal + clear claim between attempts.
+Resumes: counts existing completed runs under sandbox/ for this stage.
 """
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-# Agent / nohup shells often omit /usr/bin; heal and smoke need kubectl.
 os.environ["PATH"] = os.pathsep.join(
     [
         "/home/bp23059/.local/bin",
@@ -39,9 +38,46 @@ MODEL = "openai/gpt-4o-2024-08-06"
 MINI = "openai/gpt-4o-mini-2024-07-18"
 PROJECT = "examples/nginx"
 
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+
+def stage_prefix(stage: str) -> str:
+    return "nginx_c0_staged_e" if stage.upper() == "E" else "nginx_c0_staged_f"
+
+
+def list_out_dirs(stage: str) -> list[Path]:
+    pref = stage_prefix(stage)
+    return sorted((ROOT / "sandbox").glob(f"{pref}_r*"))
+
+
+def count_completed(stage: str) -> int:
+    n = 0
+    for d in list_out_dirs(stage):
+        summary = d / "summary.json"
+        if not summary.is_file():
+            continue
+        try:
+            if json.loads(summary.read_text(encoding="utf-8")).get("status") == "completed":
+                n += 1
+        except json.JSONDecodeError:
+            pass
+    return n
+
+
+def next_attempt_index(stage: str) -> int:
+    pref = stage_prefix(stage)
+    mx = 0
+    for d in list_out_dirs(stage):
+        name = d.name
+        if "_r" not in name:
+            continue
+        try:
+            part = name.split("_r", 1)[1].split("_", 1)[0]
+            mx = max(mx, int(part))
+        except ValueError:
+            pass
+    return mx + 1
 
 
 def log_line(batch_log: Path, msg: str) -> None:
@@ -52,7 +88,7 @@ def log_line(batch_log: Path, msg: str) -> None:
     print(line, end="")
 
 
-def run_one(stage: str, attempt: int, out_dir: Path, scrope_cascade: bool) -> tuple[int, str]:
+def run_one(stage: str, out_dir: Path, scrope_cascade: bool) -> tuple[int, str]:
     cmd = [
         sys.executable,
         "-m",
@@ -87,19 +123,15 @@ def run_one(stage: str, attempt: int, out_dir: Path, scrope_cascade: bool) -> tu
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Staged cascade batch E or F")
+    parser.add_argument("stage", choices=("E", "F", "e", "f"))
+    parser.add_argument("--target", type=int, default=5)
     parser.add_argument(
-        "stage",
-        choices=("E", "F", "e", "f"),
-        help="E=hyp+unittest4o, no scrope cascade; F=E+scrope cascade",
+        "--max-attempts",
+        type=int,
+        default=0,
+        help="0 = unlimited tries until target completed (hard cap 40 new tries per invocation)",
     )
-    parser.add_argument("--target", type=int, default=5, help="Completed cycles to collect")
-    parser.add_argument("--max-attempts", type=int, default=10, help="Max tries including failures")
-    parser.add_argument(
-        "--batch-dir",
-        type=Path,
-        default=None,
-        help="Log directory under sandbox (default: sandbox/staged_EF_batch_<date>)",
-    )
+    parser.add_argument("--batch-dir", type=Path, default=None)
     args = parser.parse_args()
     stage = args.stage.upper()
     scrope = stage == "F"
@@ -109,25 +141,27 @@ def main() -> None:
     batch_log = batch_dir / "batch.log"
     out_list = batch_dir / "out_dirs.txt"
 
+    completed = count_completed(stage)
     log_line(batch_log, f"BATCH_START stage={stage} scrope_cascade={scrope} {utc_now()}")
-    log_line(batch_log, f"TARGET={args.target} MAX_ATTEMPTS={args.max_attempts}")
+    log_line(batch_log, f"TARGET={args.target} resumed_completed={completed}")
 
-    completed = 0
-    attempt = 0
-    while completed < args.target and attempt < args.max_attempts:
-        attempt += 1
-        heal_log = batch_dir / f"heal_{attempt}.json"
-        log_line(batch_log, f"HEAL attempt={attempt} completed={completed} {utc_now()}")
-        heal = heal_environment(root=ROOT, project_path=PROJECT, log_path=heal_log)
-        (batch_dir / f"heal_{attempt}.json").write_text(
-            json.dumps(heal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    new_tries = 0
+    hard_cap = 40 if args.max_attempts == 0 else args.max_attempts
+    while completed < args.target and new_tries < hard_cap:
+        new_tries += 1
+        attempt = next_attempt_index(stage)
+        heal_log = batch_dir / f"heal_a{attempt}.json"
+        log_line(
+            batch_log,
+            f"HEAL try={new_tries} attempt_id={attempt} completed={completed} {utc_now()}",
         )
+        heal = heal_environment(root=ROOT, project_path=PROJECT, log_path=heal_log)
+        heal_log.write_text(json.dumps(heal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        prefix = "nginx_c0_staged_e" if stage == "E" else "nginx_c0_staged_f"
-        out_dir = ROOT / "sandbox" / f"{prefix}_r{attempt}_{stamp}"
+        out_dir = ROOT / "sandbox" / f"{stage_prefix(stage)}_r{attempt}_{stamp}"
         log_line(batch_log, f"START attempt={attempt} {utc_now()} {out_dir.relative_to(ROOT)}")
-        code, status = run_one(stage, attempt, out_dir, scrope_cascade=scrope)
+        code, status = run_one(stage, out_dir, scrope_cascade=scrope)
         log_line(
             batch_log,
             f"END attempt={attempt} exit={code} status={status} {utc_now()} {out_dir.relative_to(ROOT)}",
@@ -138,14 +172,15 @@ def main() -> None:
             completed += 1
             log_line(batch_log, f"COMPLETED_COUNT {completed} {utc_now()}")
 
-        if completed < args.target and attempt < args.max_attempts:
+        if completed < args.target:
             time.sleep(5)
 
+    ok = completed >= args.target
     log_line(
         batch_log,
-        f"BATCH_DONE stage={stage} completed={completed} attempts={attempt} {utc_now()}",
+        f"BATCH_DONE stage={stage} completed={completed} new_tries={new_tries} ok={ok} {utc_now()}",
     )
-    raise SystemExit(0 if completed >= args.target else 1)
+    raise SystemExit(0 if ok else 1)
 
 
 if __name__ == "__main__":
