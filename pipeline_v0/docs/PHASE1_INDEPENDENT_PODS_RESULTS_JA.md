@@ -75,16 +75,16 @@
 
 ### 4.1 サマリ表
 
-| 試行 ID | ケース | 方針 | 最終 status | ジョブ UUID | 作業ディレクトリ（cycle） | 備考 |
-| --- | --- | --- | --- | --- | --- | --- |
-| pods_live_nginx-pods-3_all4o_20261217_071114 | 3 Pod | 全 4o | completed | 2060ef89-bc06-4cc5-aff1-c8bd6431054b | cycle_20261217_071128 | smoke PASS 後に完走 |
-| pods_live_nginx-pods-3_hyp7_mini_scrope_20261217_073749 | 3 Pod | hyp7 | failed | 87117b34-1c53-4569-90b4-988a0f7cecba | cycle_20261217_073802 | MAX_MOD_COUNTS_EXCEEDED: 3 |
-| pods_live_nginx-pods-3_hyp7_mini_scrope_retry_20261217_082246 | 3 Pod | hyp7 | smoke_failed | （なし） | （なし） | E4: example-pod-3 not Ready |
-| pods_live_nginx-pods-3_hyp7_mini_scrope_retry2_20261217_082410 | 3 Pod | hyp7 | failed | 80735c48-f68e-4294-92e3-49bfcd542b0d | cycle_20261217_082539 | mod_count_loop (3) exceeded |
-| pods_live_nginx-pods-5_all4o_20261217_084710 | 5 Pod | 全 4o | completed | f31b084a-6f1e-425f-ae61-0a2f30d11292 | cycle_20261217_084805 | smoke PASS（1 回） |
-| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_091320 | 5 Pod | hyp7 | smoke_failed | （なし） | （なし） | E4: pods=5 service_http=False |
-| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_091540 | 5 Pod | hyp7 | smoke_failed | （なし） | （なし） | smoke 3 回・間に heal あり（記録不整合、後述） |
-| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_093200 | 5 Pod | hyp7 | completed | accf59ec-596b-4084-8c5c-f0eac2184b66 | cycle_20261217_093201 | **開始前 smoke を省略**（後述） |
+| 試行 ID | ケース | 方針 | 最終 status | session_id | ジョブ UUID | cycle | add_log 行数 | 備考 |
+| --- | --- | --- | --- | --- | --- | --- | ---: | --- |
+| pods_live_nginx-pods-3_all4o_20261217_071114 | 3 Pod | 全 4o | completed | pipeline_v0_c0_d34feb8f | 2060ef89-bc06-4cc5-aff1-c8bd6431054b | cycle_20261217_071128 | 35 | smoke 1 回 PASS |
+| pods_live_nginx-pods-3_hyp7_mini_scrope_20261217_073749 | 3 Pod | hyp7 | failed | pipeline_v0_c0_2d388ee8 | 87117b34-1c53-4569-90b4-988a0f7cecba | cycle_20261217_073802 | 37 | MAX_MOD_COUNTS_EXCEEDED: 3 |
+| pods_live_nginx-pods-3_hyp7_mini_scrope_retry_20261217_082246 | 3 Pod | hyp7 | smoke_failed | pipeline_v0_c0_a20b9b40 | （なし） | （なし） | — | ジョブ未作成 |
+| pods_live_nginx-pods-3_hyp7_mini_scrope_retry2_20261217_082410 | 3 Pod | hyp7 | failed | pipeline_v0_c0_bc0ba2ff | 80735c48-f68e-4294-92e3-49bfcd542b0d | cycle_20261217_082539 | 24 | mod_count_loop (3) exceeded |
+| pods_live_nginx-pods-5_all4o_20261217_084710 | 5 Pod | 全 4o | completed | pipeline_v0_c0_c3741ab6 | f31b084a-6f1e-425f-ae61-0a2f30d11292 | cycle_20261217_084805 | 34 | smoke 1 回 PASS |
+| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_091320 | 5 Pod | hyp7 | smoke_failed | pipeline_v0_c0_afd6f0d7 | （なし） | （なし） | — | ジョブ未作成 |
+| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_091540 | 5 Pod | hyp7 | smoke_failed | pipeline_v0_c0_58c2019c | （なし） | （なし） | — | smoke 3 回＋heal（記録不整合） |
+| pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_093200 | 5 Pod | hyp7 | completed | pipeline_v0_c0_565d9097 | accf59ec-596b-4084-8c5c-f0eac2184b66 | cycle_20261217_093201 | 37 | **開始前 smoke 省略** |
 
 **セルごとの完了本数（completed のみ）**
 
@@ -119,31 +119,96 @@ python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pod
 python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pods-5_hyp7_mini_scrope_20261217_093200 --project-path examples/nginx-pods-5 --model openai/gpt-4o-2024-08-06 --slot-verify llm --slot-inject llm --slot-repair llm --no-smoke-heal --phase-model hypothesis=openai/gpt-4o-mini-2024-07-18 --cascade-hypothesis --cascade-scrope-adjustment --cascade-cheap-model openai/gpt-4o-mini-2024-07-18 --cascade-expensive-model openai/gpt-4o-2024-08-06
 ```
 
-### 4.3 smoke 失敗の内容（抜粋・テキスト）
+### 4.3 foundation_smoke 結果（試行ごと・E0〜E4 テキスト）
 
-- **3 Pod retry（082246）**: E0〜E3 は PASS。E4_pod_scale_readiness が FAIL。理由: pod/example-pod-3 not Ready。
-- **5 Pod 091320**: E4 FAIL。pods=5、service_http=False、chaos_inject と pod_delete_precheck は NOT_PERFORMED。
-- **5 Pod 091540**: smoke を最大 3 回実施。各失敗のあと heal レポート上は ok=true。heal ステップ名: clear_cluster_claim、restart_api、restart_kind_node、wait_control_plane、chaos_mesh_ready、schedule_probe。3 回とも最終 verdict FAIL でジョブ未作成。
-- **5 Pod 093200**: 試行フォルダに smoke サブディレクトリなし。事後メモに「smoke 失敗のため skip-smoke で実行」と skip_smoke=true。保存された起動コマンド文字列には --skip-smoke が **含まれていない**（運用と記録の不一致）。
+共通: E0 はルートディスク free_pct=2.2（閾値 10、共有サーバー warn_only）。E3 は Chaos Mesh running=3/3。E4 で chaos_inject と pod_delete_precheck は本 smoke では NOT_PERFORMED（注入経路の事前確認は別チェック）。
+
+| 試行 ID | E1 api_mem（要約） | E2 kind | E4 結果 |
+| --- | --- | --- | --- |
+| 3_all4o_071114 | PASS 0.35 GiB | PASS | PASS pods=3 service_http=True |
+| 3_hyp7_073749 | PASS 0.39 GiB | PASS | PASS pods=3 service_http=True |
+| 3_hyp7_retry_082246 | PASS 0.41 GiB | PASS | **FAIL** pod/example-pod-3 not Ready |
+| 3_hyp7_retry2_082410 | PASS 0.21 GiB | PASS | PASS pods=3 service_http=True |
+| 5_all4o_084710 | PASS 0.21 GiB | PASS | PASS pods=5 service_http=True |
+| 5_hyp7_091320 | PASS 0.21 GiB | PASS | **FAIL** pods=5 service_http=False |
+| 5_hyp7_091540 試行1 | PASS 0.21 GiB | PASS | **FAIL** pod/example-pod-1 not Ready |
+| 5_hyp7_091540 試行2 | （試行2 smoke 記録） | PASS | **FAIL** pods=5 service_http=False |
+| 5_hyp7_091540 試行3 | PASS 0.21 GiB | PASS | **FAIL** pod/example-pod-2 not Ready |
+| 5_hyp7_093200 | （未実施） | — | smoke ディレクトリなし |
+
+**5 Pod 091540 の 3 回 smoke**: 各失敗後に heal（ok=true）。ステップ: clear_cluster_claim、restart_api、restart_kind_node、wait_control_plane、chaos_mesh_ready、schedule_probe。保存起動コマンドは --no-smoke-heal だが実際は smoke_heal 付き 3 回だった。
+
+**5 Pod 093200**: 事後メモ skip_smoke=true、「smoke 失敗のため skip-smoke で実行」。保存コマンドに --skip-smoke フラグなし。
 
 ### 4.4 手法側失敗（ENV ではない）
 
-- **MAX_MOD_COUNTS_EXCEEDED: 3**（3 Pod hyp7 初回）: 仮説フェーズで修正ループが上限 3 に達した。smoke や Mesh 落ちではない。
-- **mod_count_loop (3) exceeded**（3 Pod hyp7 retry2）: 同様に修正ループ上限。故障 refiner 付近の技法側失敗として分類する。
+**3 Pod hyp7 073749（MAX_MOD_COUNTS_EXCEEDED: 3）**
+
+- smoke は PASS 済みでジョブは作成・実行されたが完走前に失敗。
+- トークン集計上は preprocessing・hypothesis・experiment・analysis・improvement まで到達し、experiment_replan まで 8 行・入力 33574・出力 2745 が記録されている（仮説だけで止まったわけではない）。
+- cascade イベント 18 件: cheap_ok 14、escalate 2、expensive_ok 2。
+- エラー文字列は修正ループ上限（3 回）超過。環境 smoke / Mesh 落ちではない。
+
+**3 Pod hyp7 retry2（mod_count_loop (3) exceeded）**
+
+- smoke PASS 後にジョブ作成。add_log 24 行で早期終了（073749 の 37 行より短い）。
+- 入力 57012 / 出力 5116、USD 目安 0.082（混在按分・naive）。モデル別ログ行数: 4o が 11 行、mini が 13 行。
+- フェーズ別内訳は token 要約 JSON に未集計（別形式のため本書では行数のみ）。
 
 ---
 
-## 5. トークン・コスト（参考推定）
+## 5. トークン・コスト（参考推定・全試行）
 
-いずれも agent ログ行からの **単純合算（naive）**。公式請求額ではない。k8s_summary_agent は同一試行内で入力が累積記録されるため、行を足し合わせると前処理コストを過大に見積もりやすい（各完走試行で注意書きあり）。
+いずれも agent ログ行からの **単純合算（naive）**。公式請求額ではない。単価は 4o を入力 2.50 USD / 1M・出力 10 USD / 1M の historical 仮定、混在は mini 安価側の按分（試行ごと JSON のキー名が異なるが同趣旨）。
 
-| 試行 | status | 入出力トークン（naive 合算） | USD 目安 | 補足 |
-| --- | --- | ---: | ---: | --- |
-| 3 Pod 全 4o | completed | 入力 102791 / 出力 11990 | 0.377（全 4o 単価仮定） | k8s_summary 4 行、最終入力付近 1386 トークン程度の可能性 |
-| 5 Pod 全 4o | completed | 入力 109342 / 出力 10233 | 0.376 | k8s_summary 6 行 |
-| 5 Pod hyp7 093200 | completed | 入力 109657 / 出力 9876 | 0.207（モデル混在按分） | mini 行 16、4o 行 21。cascade: cheap_ok 14、escalate 2、expensive_ok 2。**smoke 省略あり** |
+**k8s_summary_agent**: 試行内で入力トークンが累積記録される。行の in を足すと前処理を過大見積もり。3 Pod 完走系列の入力推移は 352 → 704 → 1056 → 1386（4 ループ）。5 Pod 全 4o 完走は 352 → 704 → 1056 → 1408 → 1760 → 2090（6 ループ）。
 
-未完走試行（failed / smoke_failed）については本まとめ時点で同一形式の token_summary を付けていない試行がある。
+### 5.1 試行別サマリ（ジョブ作成〜失敗/完走まで）
+
+| 試行（短縮名） | status | 入力 tokens | 出力 tokens | USD 目安 | 4o 行数 | mini 行数 | cascade cheap/esc/expensive |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 3_all4o_071114 | completed | 102791 | 11990 | 0.377 | （全 4o） | 0 | — |
+| 3_hyp7_073749 | failed | 106758 | 11229 | 0.214 | 21 | 16 | 14 / 2 / 2 |
+| 3_hyp7_retry2_082410 | failed | 57012 | 5116 | 0.082 | 11 | 13 | （未集計） |
+| 3_hyp7_retry_082246 | smoke_failed | — | — | — | — | — | ジョブ未作成 |
+| 5_all4o_084710 | completed | 109342 | 10233 | 0.376 | （全 4o） | 0 | — |
+| 5_hyp7_091320 | smoke_failed | — | — | — | — | — | ジョブ未作成 |
+| 5_hyp7_091540 | smoke_failed | — | — | — | — | — | ジョブ未作成 |
+| 5_hyp7_093200 | completed | 109657 | 9876 | 0.207 | 21 | 16 | 14 / 2 / 2 |
+
+### 5.2 フェーズ別（in / out / log 行数）
+
+**3 Pod hyp7 073749（failed）**
+
+| phase | rows | in | out |
+| --- | ---: | ---: | ---: |
+| preprocessing | 7 | 6035 | 1485 |
+| hypothesis | 15 | 40168 | 4660 |
+| experiment | 5 | 16382 | 1294 |
+| analysis | 1 | 4752 | 649 |
+| improvement | 1 | 5847 | 396 |
+| experiment_replan | 8 | 33574 | 2745 |
+| postprocessing | 0 | — | — |
+
+**5 Pod 全 4o 084710（completed）**
+
+| phase | rows | in | out |
+| --- | ---: | ---: | ---: |
+| preprocessing | 9 | 10513 | 2982 |
+| hypothesis | 12 | 35998 | 3556 |
+| experiment | 5 | 18604 | 1261 |
+| experiment_replan | 4 | 16757 | 528 |
+| analysis | 1 | 5214 | 578 |
+| improvement | 2 | 13714 | 766 |
+| postprocessing | 1 | 8542 | 562 |
+
+**3 Pod 全 4o 071114・5 Pod hyp7 093200**: フェーズ別 CSV は token 要約に未出力（合算・モデル別のみ）。093200 は 4o 入力 51506/出力 6762、mini 入力 58151/出力 3114。
+
+### 5.3 マニフェスト静的検査（実機試行共通）
+
+3 Pod 試行: manifest_input_bytes=831、pod 名 example-pod-1/2/3、Skaffold rawYaml は pod-1/2/3.yaml と service.yaml の 4 ファイル。
+
+5 Pod 試行: manifest_input_bytes=1277、pod 名 example-pod-1 〜 5、rawYaml 6 ファイル（pod×5 + service）。静的検査 ok=true、issues 空。
 
 ---
 
@@ -212,8 +277,19 @@ python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pod
 - run_c0_official における smoke ゲート、--no-smoke-heal、--skip-smoke（debug 想定）オプション。
 - オフライン回帰用テスト（スケール展開、Pod 第1段階、マニフェストトークン、enqueue EOF）。
 
-実機の生ログ・認証情報は本書に含めない。試行の生データはサンドボックス配下の各試行 ID フォルダに残る（サーバー上）。
+---
+
+## 11. 本書に含めないデータ（意図的な省略）
+
+- agent_log.jsonl の入出力本文、プロンプト全文、生成 YAML の全文
+- API キー、kubeconfig、認証ヘッダ
+- foundation_smoke の stdout 全文（上表は summary 行のみ）
+- c0_job_status.jsonl の全イベント時系列
+- オフライン 4 通りプレビューで出力したモックログの数値一式（実測ではないため）
+- サイクル内の個別エージェント名・停止行番号（mod 上限の **エージェント粒度**は要約 JSON に無く、生ログ解析が別途必要）
+
+サーバー上のサンドボックスには試行 ID ごとに summary・smoke・token 要約・cycle ディレクトリが残るが、**本書はそれらの要約値を転載したもの**であり、生ログの代替ではない。
 
 ---
 
-*記録作成: 2025-12-20（UTC）。対象ブランチ: research/pipeline-v0。*
+*記録作成: 2025-12-20（UTC）。詳細データ追記: 同日内。対象ブランチ: research/pipeline-v0。*
