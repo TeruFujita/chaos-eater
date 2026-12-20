@@ -40,7 +40,7 @@
 - hypothesis フェーズだけ phase_model で openai/gpt-4o-mini-2024-07-18
 - cascade_hypothesis と cascade_scrope_adjustment を有効
 - cheap: mini、expensive: 4o
-- 仮説フェーズ内の 7 役（定常状態ドラフト、状態検査、閾値、unittest 作成、定常完了チェック、故障シナリオ仮定、故障 refin er）のうち cascade 対象は設計上 hypothesis 側が中心。再計画の scrope_adjustment も mini 優先 cascade の対象。
+- 仮説フェーズ内の 7 役（定常状態ドラフト、状態検査、閾値、unittest 作成、定常完了チェック、故障シナリオ仮定、故障 refiner）のうち cascade 対象は設計上 hypothesis 側が中心。再計画の scrope_adjustment も mini 優先 cascade の対象。
 
 ### 2.3 実機起動コマンドの共通部
 
@@ -129,7 +129,7 @@ python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pod
 ### 4.4 手法側失敗（ENV ではない）
 
 - **MAX_MOD_COUNTS_EXCEEDED: 3**（3 Pod hyp7 初回）: 仮説フェーズで修正ループが上限 3 に達した。smoke や Mesh 落ちではない。
-- **mod_count_loop (3) exceeded**（3 Pod hyp7 retry2）: 同様に修正ループ上限。故障 refin er 付近の技法側失敗として分類する。
+- **mod_count_loop (3) exceeded**（3 Pod hyp7 retry2）: 同様に修正ループ上限。故障 refiner 付近の技法側失敗として分類する。
 
 ---
 
