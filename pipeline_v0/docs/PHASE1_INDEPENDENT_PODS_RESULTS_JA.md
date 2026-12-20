@@ -145,13 +145,15 @@ python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pod
 **3 Pod hyp7 073749（MAX_MOD_COUNTS_EXCEEDED: 3）**
 
 - smoke は PASS 済みでジョブは作成・実行されたが完走前に失敗。
-- トークン集計上は preprocessing・hypothesis・experiment・analysis・improvement まで到達し、experiment_replan まで 8 行・入力 33574・出力 2745 が記録されている（仮説だけで止まったわけではない）。
+- API ジョブ状態の最終行: current_phase=**improvement**、current_agent=**replanning_0**、progress=Job failed: MAX_MOD_COUNTS_EXCEEDED: 3。停止は改善フェーズ内の再計画エージェント付近（仮説のみで止まったわけではない）。
+- トークン集計上は preprocessing・hypothesis・experiment・analysis・improvement まで到達し、experiment_replan まで 8 行・入力 33574・出力 2745 が記録されている。
 - cascade イベント 18 件: cheap_ok 14、escalate 2、expensive_ok 2。
-- エラー文字列は修正ループ上限（3 回）超過。環境 smoke / Mesh 落ちではない。
+- 環境 smoke / Mesh 落ちではない。
 
 **3 Pod hyp7 retry2（mod_count_loop (3) exceeded）**
 
 - smoke PASS 後にジョブ作成。add_log 24 行で早期終了（073749 の 37 行より短い）。
+- API ジョブ状態の最終行: current_phase=**hypothesis**、current_agent=**fault_refiner**、progress=Job failed: mod_count_loop (3) exceeded.
 - 入力 57012 / 出力 5116、USD 目安 0.082（混在按分・naive）。モデル別ログ行数: 4o が 11 行、mini が 13 行。
 - フェーズ別内訳は token 要約 JSON に未集計（別形式のため本書では行数のみ）。
 
@@ -286,7 +288,7 @@ python3 -m pipeline_v0.src.run_c0_official --out-dir sandbox/pods_live_nginx-pod
 - foundation_smoke の stdout 全文（上表は summary 行のみ）
 - c0_job_status.jsonl の全イベント時系列
 - オフライン 4 通りプレビューで出力したモックログの数値一式（実測ではないため）
-- サイクル内の個別エージェント名・停止行番号（mod 上限の **エージェント粒度**は要約 JSON に無く、生ログ解析が別途必要）
+- サイクル内の agent_log 行単位の修正履歴（mod 上限時の **フェーズ・エージェント名**は job_status 最終行から 073749・retry2 の 2 試行のみ本書 §4.4 に記載）
 
 サーバー上のサンドボックスには試行 ID ごとに summary・smoke・token 要約・cycle ディレクトリが残るが、**本書はそれらの要約値を転載したもの**であり、生ログの代替ではない。
 
