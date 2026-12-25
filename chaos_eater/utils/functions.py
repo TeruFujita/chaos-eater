@@ -428,15 +428,17 @@ def with_display(display_handler: Optional[DisplayHandler] = None):
         return wrapper
     return decorator
 
-def enqueue_output(out, queue):
+def enqueue_output(out, queue, *, text_mode: bool = True):
     """
     Helper function to enqueue subprocess output
     
     Args:
         out: Subprocess output stream
         queue: Queue to store output lines
+        text_mode: True when Popen(..., universal_newlines=True); EOF sentinel is '' not b''
     """
-    for line in iter(out.readline, b''):
+    sentinel: str | bytes = "" if text_mode else b""
+    for line in iter(out.readline, sentinel):
         queue.put(line)
     out.close()
 

@@ -175,6 +175,101 @@ def schedule_probe(
 ) -> dict[str, Any]:
     """Apply workload and wait Ready/Available (aligned with foundation smoke E4)."""
     pp = (project_path or "").replace("\\", "/")
+    if "nginx-pods-" in pp:
+        from pipeline_v0.src.pod_scale_project import (
+            POD_CASES,
+            case_id_from_pod_project_path,
+            example_dir,
+            kubectl_delete_resource_args,
+            pod_manifest_paths,
+        )
+
+        case_id = case_id_from_pod_project_path(pp)
+        if not case_id:
+            return {"ok": False, "step": "pod_scale_case", "stderr": "unknown pod scale case"}
+        spec = POD_CASES[case_id]
+        delete_targets = kubectl_delete_resource_args(case_id)
+        if delete_targets:
+            _kubectl(
+                ctx,
+                "-n",
+                "default",
+                "delete",
+                *delete_targets,
+                "--ignore-not-found",
+                "--wait=false",
+            )
+        time.sleep(2)
+        svc = example_dir(case_id) / "service.yaml"
+        for m in pod_manifest_paths(case_id) + [svc]:
+            apply = _kubectl(ctx, "-n", "default", "apply", "-f", str(m))
+            if apply.returncode != 0:
+                return {"ok": False, "step": f"apply_{m.name}", "stderr": (apply.stderr or "")[:300]}
+        last_ok = True
+        for pod_name in spec.pod_names:
+            wait = _kubectl(
+                ctx,
+                "-n",
+                "default",
+                "wait",
+                "--for=condition=Ready",
+                f"pod/{pod_name}",
+                f"--timeout={timeout_s}s",
+                timeout=timeout_s + 30,
+            )
+            last_ok = wait.returncode == 0
+        return {
+            "ok": last_ok,
+            "step": "wait_pod_scale_ready",
+            "stderr": "" if last_ok else (wait.stderr or "")[:300],
+        }
+
+    if "nginx-scale-" in pp:
+        from pipeline_v0.src.scale_project import (
+            CASES,
+            case_id_from_project_path,
+            kubectl_delete_args,
+            list_manifest_paths,
+        )
+
+        case_id = case_id_from_project_path(pp)
+        if not case_id:
+            return {"ok": False, "step": "scale_case", "stderr": "unknown scale case"}
+        delete_targets = kubectl_delete_args(case_id)
+        if delete_targets:
+            _kubectl(
+                ctx,
+                "-n",
+                "default",
+                "delete",
+                *delete_targets,
+                "--ignore-not-found",
+                "--wait=false",
+            )
+        time.sleep(2)
+        for m in list_manifest_paths(case_id):
+            apply = _kubectl(ctx, "-n", "default", "apply", "-f", str(m))
+            if apply.returncode != 0:
+                return {"ok": False, "step": f"apply_{m.name}", "stderr": (apply.stderr or "")[:300]}
+        last_ok = True
+        for dep_name, _ in CASES[case_id].deployments:
+            wait = _kubectl(
+                ctx,
+                "-n",
+                "default",
+                "wait",
+                "--for=condition=Available",
+                f"deployment/{dep_name}",
+                f"--timeout={timeout_s}s",
+                timeout=timeout_s + 30,
+            )
+            last_ok = wait.returncode == 0
+        return {
+            "ok": last_ok,
+            "step": "wait_scale_deployments",
+            "stderr": "" if last_ok else (wait.stderr or "")[:300],
+        }
+
     if "nginx-plus" in pp:
         example_dir = root / "examples/nginx-plus"
         manifests = [
@@ -215,6 +310,9 @@ def schedule_probe(
             "stderr": (wait.stderr or "")[:300],
         }
 
+    norm = pp.rstrip("/")
+    if not norm.endswith("examples/nginx"):
+        return {"ok": False, "step": "schedule_probe", "stderr": f"unrouted project_path={pp}"}
     pod_yaml = root / "examples/nginx/pod.yaml"
     _kubectl(ctx, "-n", "default", "delete", "pod", "example-pod", "--ignore-not-found", "--wait=false")
     time.sleep(2)

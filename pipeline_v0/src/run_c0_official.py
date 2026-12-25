@@ -247,6 +247,7 @@ def run_c0(
     skip_smoke: bool = False,
     smoke_attempts: int = DEFAULT_SMOKE_ATTEMPTS,
     smoke_heal: bool = True,
+    heal_before_run: bool = False,
 ) -> dict[str, Any]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -254,6 +255,30 @@ def run_c0(
     slot_verify = (slot_verify or "llm").lower()
     slot_inject = (slot_inject or "llm").lower()
     slot_repair = (slot_repair or "llm").lower()
+
+    if heal_before_run:
+        pre_heal_path = out_dir / "pre_heal.json"
+        pre_heal = heal_environment(
+            root=ROOT,
+            ctx=kube_context,
+            log_path=pre_heal_path,
+            project_path=project_path,
+        )
+        if not pre_heal.get("ok"):
+            summary = {
+                "side": "C0",
+                "pipeline": "official_api",
+                "status": "pre_heal_failed",
+                "error": "pre_heal_failed",
+                "session_id": session_id,
+                "job_id": None,
+                "pre_heal": pre_heal,
+                "class": "ENV/HEAL",
+            }
+            (out_dir / "summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            return summary
 
     # Gate: the shared smoke (incl. API memory check) must PASS before any job is created.
     # On failure, optionally heal kind/API and retry the same run (env recovery, not method).
@@ -539,6 +564,11 @@ def main() -> None:
         action="store_true",
         help="Disable kind/API heal between smoke failures",
     )
+    parser.add_argument(
+        "--heal-before-run",
+        action="store_true",
+        help="Run env_heal (clear Redis claim + restart API/kind + wait Ready) before smoke, matching 2026-12-10 batch",
+    )
     args = parser.parse_args()
     phase_models: dict[str, str] | None = None
     if args.phase_model:
@@ -594,6 +624,7 @@ def main() -> None:
         skip_smoke=args.skip_smoke,
         smoke_attempts=args.smoke_attempts,
         smoke_heal=not args.no_smoke_heal,
+        heal_before_run=args.heal_before_run,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     raise SystemExit(0 if summary.get("status") == "completed" else 1)

@@ -1,0 +1,10 @@
+apiVersion: skaffold/v3
+kind: Config
+metadata:
+  name: nginx-pods-3
+manifests:
+  rawYaml:
+    - pod-1.yaml
+    - pod-2.yaml
+    - pod-3.yaml
+    - service.yaml

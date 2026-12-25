@@ -22,8 +22,19 @@ API_MEM_WARN_GIB = 32.0
 API_MEM_FAIL_GIB = 96.0
 
 
-def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _run(
+    cmd: list[str],
+    timeout: int = 120,
+    *,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
 
 
 def _check(name: str, ok: bool, detail: str, *, severity: str = "fail") -> dict[str, Any]:
@@ -143,6 +154,27 @@ def _uses_nginx_plus(project_path: str) -> bool:
     return "nginx-plus" in (project_path or "").replace("\\", "/")
 
 
+def _uses_scale_project(project_path: str) -> bool:
+    from pipeline_v0.src.scale_project import is_scale_project
+
+    return is_scale_project(project_path)
+
+
+def _uses_pod_scale_project(project_path: str) -> bool:
+    from pipeline_v0.src.pod_scale_project import is_pod_scale_project
+
+    return is_pod_scale_project(project_path)
+
+
+def _uses_baseline_nginx(project_path: str) -> bool:
+    norm = (project_path or "").replace("\\", "/").rstrip("/")
+    if _uses_pod_scale_project(project_path) or _uses_scale_project(project_path):
+        return False
+    if _uses_nginx_plus(project_path):
+        return False
+    return norm.endswith("examples/nginx")
+
+
 def check_nginx_plus_podkill(ctx: str, root: Path) -> dict[str, Any]:
     """T1 deploy nginx-plus + T2 pod-kill on frontend: Deployment must recover Ready replicas."""
     example_dir = root / "examples/nginx-plus"
@@ -246,6 +278,331 @@ def check_nginx_plus_podkill(ctx: str, root: Path) -> dict[str, Any]:
         )
 
 
+def check_pod_scale_readiness(ctx: str, root: Path, project_path: str) -> dict[str, Any]:
+    """E4 for nginx-pods-3/5: isolated PodChaos (pod-kill) check + independent Pods Ready + Service HTTP."""
+    from pipeline_v0.src.pod_scale_project import (
+        POD_CASES,
+        case_id_from_pod_project_path,
+        example_dir,
+        kubectl_delete_resource_args,
+        pod_manifest_paths,
+    )
+
+    case_id = case_id_from_pod_project_path(project_path)
+    if not case_id:
+        return _check("E4_pod_scale_readiness", False, "pod scale case id not resolved")
+    spec = POD_CASES[case_id]
+    probe_name = "ce-smoke-podkill-probe"
+    fault_name = "v0-pod-scale-smoke-podkill"
+    probe_pod_json = json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": probe_name,
+                "namespace": "default",
+                "labels": {"app": probe_name},
+            },
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [
+                    {
+                        "name": "example-container",
+                        "image": "nginx:1.17.1",
+                        "ports": [{"containerPort": 80}],
+                    }
+                ],
+            },
+        }
+    )
+    probe_fault_json = json.dumps(
+        {
+            "apiVersion": "chaos-mesh.org/v1alpha1",
+            "kind": "PodChaos",
+            "metadata": {"name": fault_name, "namespace": "chaos-eater"},
+            "spec": {
+                "action": "pod-kill",
+                "mode": "one",
+                "duration": "30s",
+                "selector": {
+                    "namespaces": ["default"],
+                    "labelSelectors": {"app": probe_name},
+                },
+            },
+        }
+    )
+    try:
+        delete_targets = kubectl_delete_resource_args(case_id)
+        if delete_targets:
+            _run(
+                [
+                    "kubectl",
+                    "--context",
+                    ctx,
+                    "-n",
+                    "default",
+                    "delete",
+                    *delete_targets,
+                    "--ignore-not-found",
+                    "--wait=false",
+                ],
+                timeout=120,
+            )
+        _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "default",
+                "delete",
+                "pod",
+                probe_name,
+                "--ignore-not-found",
+                "--wait=false",
+            ],
+            timeout=30,
+        )
+        _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "chaos-eater",
+                "delete",
+                "podchaos",
+                fault_name,
+                "--ignore-not-found",
+                "--wait=false",
+            ],
+            timeout=30,
+        )
+        time.sleep(1)
+
+        # 1) Verify Chaos Mesh PodChaos (pod-kill) path on an isolated single Pod (matches 2026-12-10 E4_nginx_podkill)
+        probe_apply = _run(
+            ["kubectl", "--context", ctx, "-n", "default", "apply", "-f", "-"],
+            input_text=probe_pod_json,
+        )
+        if probe_apply.returncode != 0:
+            return _check(
+                "E4_pod_scale_readiness",
+                False,
+                f"apply probe pod failed: {(probe_apply.stderr or '')[:200]}",
+            )
+        probe_wait = _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "default",
+                "wait",
+                "--for=condition=Ready",
+                f"pod/{probe_name}",
+                "--timeout=120s",
+            ],
+            timeout=150,
+        )
+        if probe_wait.returncode != 0:
+            return _check("E4_pod_scale_readiness", False, "probe pod not Ready before PodChaos inject")
+        inj = _run(
+            ["kubectl", "--context", ctx, "-n", "chaos-eater", "apply", "-f", "-"],
+            input_text=probe_fault_json,
+        )
+        if inj.returncode != 0:
+            return _check(
+                "E4_pod_scale_readiness",
+                False,
+                f"apply probe PodChaos failed: {(inj.stderr or '')[:200]}",
+            )
+        probe_gone = False
+        for _ in range(40):
+            g = _run(["kubectl", "--context", ctx, "-n", "default", "get", "pod", probe_name])
+            if g.returncode != 0:
+                probe_gone = True
+                break
+            time.sleep(3)
+        _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "chaos-eater",
+                "delete",
+                "podchaos",
+                fault_name,
+                "--ignore-not-found",
+                "--wait=false",
+            ],
+            timeout=30,
+        )
+        if not probe_gone:
+            return _check(
+                "E4_pod_scale_readiness",
+                False,
+                "probe pod still present after PodChaos wait",
+            )
+
+        # 2) Verify target 3/5 Pods Ready + Service HTTP reachability
+        svc = example_dir(case_id) / "service.yaml"
+        for m in pod_manifest_paths(case_id) + [svc]:
+            apply = _run(["kubectl", "--context", ctx, "-n", "default", "apply", "-f", str(m)])
+            if apply.returncode != 0:
+                return _check(
+                    "E4_pod_scale_readiness",
+                    False,
+                    f"apply failed {m.name}: {(apply.stderr or '')[:200]}",
+                )
+        for pod_name in spec.pod_names:
+            wait = _run(
+                [
+                    "kubectl",
+                    "--context",
+                    ctx,
+                    "-n",
+                    "default",
+                    "wait",
+                    "--for=condition=Ready",
+                    f"pod/{pod_name}",
+                    "--timeout=180s",
+                ],
+                timeout=200,
+            )
+            if wait.returncode != 0:
+                return _check(
+                    "E4_pod_scale_readiness",
+                    False,
+                    f"pod/{pod_name} not Ready",
+                )
+        url = f"http://{spec.service_name}.default.svc.cluster.local:80/"
+        curl = _run(
+            [
+                "kubectl",
+                "--context",
+                ctx,
+                "-n",
+                "default",
+                "run",
+                f"ce-pod-smoke-{case_id}"[:50].replace("_", "-"),
+                "--rm",
+                "-i",
+                "--restart=Never",
+                "--image=curlimages/curl:8.5.0",
+                "--",
+                "curl",
+                "-fsS",
+                url,
+            ],
+            timeout=120,
+        )
+        ok_http = curl.returncode == 0
+        return _check(
+            "E4_pod_scale_readiness",
+            ok_http,
+            f"pods={spec.pod_count} service_http={ok_http} chaos_inject=PASS",
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _check("E4_pod_scale_readiness", False, f"TimeoutExpired: {exc.cmd!r}")
+
+
+def check_scale_readiness(ctx: str, root: Path, project_path: str) -> dict[str, Any]:
+    """E4 for nginx-scale-*: deploy, wait Ready/Available, optional HTTP — no chaos inject."""
+    from pipeline_v0.src.scale_project import (
+        CASES,
+        case_id_from_project_path,
+        kubectl_delete_args,
+        list_manifest_paths,
+    )
+
+    case_id = case_id_from_project_path(project_path)
+    if not case_id:
+        return _check("E4_scale_readiness", False, "scale case id not resolved")
+    spec = CASES[case_id]
+    try:
+        delete_targets = kubectl_delete_args(case_id)
+        if delete_targets:
+            _run(
+                ["kubectl", "--context", ctx, "-n", "default", "delete", *delete_targets, "--ignore-not-found", "--wait=false"],
+                timeout=120,
+            )
+        time.sleep(1)
+        for m in list_manifest_paths(case_id):
+            apply = _run(["kubectl", "--context", ctx, "apply", "-f", str(m)])
+            if apply.returncode != 0:
+                return _check(
+                    "E4_scale_readiness",
+                    False,
+                    f"apply failed {m.name}: {(apply.stderr or '')[:200]}",
+                )
+        for dep_name, replicas in spec.deployments:
+            wait = _run(
+                [
+                    "kubectl",
+                    "--context",
+                    ctx,
+                    "-n",
+                    "default",
+                    "wait",
+                    "--for=condition=Available",
+                    f"deployment/{dep_name}",
+                    "--timeout=180s",
+                ],
+                timeout=200,
+            )
+            if wait.returncode != 0:
+                return _check(
+                    "E4_scale_readiness",
+                    False,
+                    f"deployment/{dep_name} not Available (want replicas={replicas})",
+                )
+        # HTTP probes via ephemeral curl pod (best-effort)
+        http_notes: list[str] = []
+        for chk in spec.http_checks:
+            svc = chk.get("service")
+            port = chk.get("port", 80)
+            expect = chk.get("body_contains")
+            url = f"http://{svc}.default.svc.cluster.local:{port}{chk.get('path', '/')}"
+            curl = _run(
+                [
+                    "kubectl",
+                    "--context",
+                    ctx,
+                    "-n",
+                    "default",
+                    "run",
+                    f"ce-smoke-curl-{case_id}"[:50].replace("_", "-"),
+                    "--rm",
+                    "-i",
+                    "--restart=Never",
+                    "--image=curlimages/curl:8.5.0",
+                    "--",
+                    "curl",
+                    "-fsS",
+                    url,
+                ],
+                timeout=120,
+            )
+            body = (curl.stdout or "")[:500]
+            ok_http = curl.returncode == 0 and (expect is None or expect in body)
+            http_notes.append(f"{svc}:{port} ok={ok_http} expect={expect!r}")
+            if not ok_http:
+                return _check(
+                    "E4_scale_readiness",
+                    False,
+                    " | ".join(http_notes) + " | chaos_inject=NOT_PERFORMED",
+                )
+        return _check(
+            "E4_scale_readiness",
+            True,
+            " | ".join(http_notes) + " | chaos_inject=NOT_PERFORMED",
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _check("E4_scale_readiness", False, f"TimeoutExpired: {exc.cmd!r}")
+
+
 def check_nginx_podkill(ctx: str, root: Path) -> dict[str, Any]:
     """T1 deploy + T2 pod-kill: pod must disappear (Never)."""
     pod_yaml = root / "examples/nginx/pod.yaml"
@@ -332,11 +689,20 @@ def run_smoke(
     project_path: str = "examples/nginx",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    workload = (
-        check_nginx_plus_podkill(ctx, root)
-        if _uses_nginx_plus(project_path)
-        else check_nginx_podkill(ctx, root)
-    )
+    if _uses_pod_scale_project(project_path):
+        workload = check_pod_scale_readiness(ctx, root, project_path)
+    elif _uses_scale_project(project_path):
+        workload = check_scale_readiness(ctx, root, project_path)
+    elif _uses_nginx_plus(project_path):
+        workload = check_nginx_plus_podkill(ctx, root)
+    elif _uses_baseline_nginx(project_path):
+        workload = check_nginx_podkill(ctx, root)
+    else:
+        workload = _check(
+            "E4_workload",
+            False,
+            f"unknown project_path for smoke routing: {project_path}",
+        )
     checks = [
         check_disk_root(),
         check_api_mem(),
